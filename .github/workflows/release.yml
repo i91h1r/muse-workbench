@@ -2,18 +2,43 @@ name: Release macOS (arm64)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump type (patch / minor / major)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-mac-arm64
+  cancel-in-progress: false
+
 jobs:
   release-mac-arm64:
+    if: >-
+      github.event_name != 'push' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (
+        !startsWith(github.event.head_commit.message, 'chore(release):') &&
+        !contains(github.event.head_commit.message, '[skip release]')
+      )
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -22,6 +47,67 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Compute release version
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch --tags --force
+          BUMP="${{ inputs.bump || 'patch' }}"
+          NEXT_VERSION=$(node -e '
+            const fs = require("node:fs");
+            const { execFileSync } = require("node:child_process");
+            const bump = process.argv[1] || "patch";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const existingTags = new Set(
+              execFileSync("git", ["tag", "-l", "v*"], { encoding: "utf8" })
+                .split(/\r?\n/)
+                .map((s) => s.trim())
+                .filter(Boolean),
+            );
+            const parse = (v) => {
+              const m = String(v).trim().replace(/^v/, "").match(/^(\d+)\.(\d+)\.(\d+)$/);
+              return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : [0, 1, 0];
+            };
+            const cmp = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+            let base = parse(pkg.version);
+            for (const tag of existingTags) {
+              const t = parse(tag);
+              if (cmp(t, base) > 0) base = t;
+            }
+            let [maj, min, pat] = base;
+            if (bump === "major") { maj += 1; min = 0; pat = 0; }
+            else if (bump === "minor") { min += 1; pat = 0; }
+            else { pat += 1; }
+            while (existingTags.has(`v${maj}.${min}.${pat}`)) {
+              pat += 1;
+            }
+            process.stdout.write(`${maj}.${min}.${pat}`);
+          ' "$BUMP")
+
+          node -e '
+            const fs = require("node:fs");
+            const nextVersion = process.argv[1];
+            const raw = fs.readFileSync("package.json", "utf8");
+            const updated = raw.replace(/"version"\s*:\s*"[^"]+"/, `"version": "${nextVersion}"`);
+            if (updated === raw) throw new Error("Failed to update version in package.json");
+            fs.writeFileSync("package.json", updated);
+          ' "$NEXT_VERSION"
+
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "auto_bump=true" >> "$GITHUB_OUTPUT"
+          echo "Resolved next release version: v${NEXT_VERSION}"
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -43,11 +129,38 @@ jobs:
           shasum -a 256 *.dmg *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Commit bumped version and push tag
+        if: steps.ver.outputs.auto_bump == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add package.json
+          git commit -m "chore(release): ${{ steps.ver.outputs.tag }} [skip ci]"
+          git tag -a "${{ steps.ver.outputs.tag }}" -m "Release ${{ steps.ver.outputs.tag }}"
+          git fetch origin main
+          if [ "$(git rev-parse HEAD~1)" = "$(git rev-parse origin/main)" ]; then
+            git push origin HEAD:main
+          else
+            echo "origin/main advanced during packaging; pushing release tag only and letting queued run update main."
+          fi
+          git push origin "${{ steps.ver.outputs.tag }}"
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Muse Workbench ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
+          body: |
+            ### 安装与首次启动（macOS Apple Silicon）
+            本版本使用 ad-hoc 签名（未经过 Apple 公证）。下载拖入「应用程序」后，首次打开若提示「已损坏」或「无法验证开发者」，在终端执行一次即可：
+
+            ```bash
+            xattr -cr "/Applications/Muse Workbench.app"
+            ```
+
+            附件校验值见 `SHA256SUMS.txt`。
           files: |
             dist/*.dmg
             dist/*.zip
