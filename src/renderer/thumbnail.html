@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Thumbnail Worker</title>
+  </head>
+  <body>
+    <script>
+      window.thumbBridge.onCapture(function (job) {
+        var video = document.createElement('video');
+        video.muted = true;
+        video.preload = 'auto';
+        video.crossOrigin = 'anonymous';
+        var settled = false;
+
+        function finish(payload) {
+          if (settled) return;
+          settled = true;
+          try {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+          } catch (_) {}
+          window.thumbBridge.sendReply(job.replyChannel, payload);
+        }
+
+        function captureFrame() {
+          try {
+            var w = video.videoWidth || 480;
+            var h = video.videoHeight || 270;
+            var maxW = 480;
+            var scale = w > maxW ? maxW / w : 1;
+            var canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(w * scale));
+            canvas.height = Math.max(1, Math.round(h * scale));
+            var ctx = canvas.getContext('2d');
+            if (!ctx) return finish({ ok: false });
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            var dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+            finish({ ok: true, dataUrl: dataUrl });
+          } catch (_) {
+            finish({ ok: false });
+          }
+        }
+
+        video.addEventListener('loadeddata', function () {
+          var targetTime = Number.isFinite(video.duration) && video.duration > 0.8 ? 0.5 : 0;
+          if (targetTime > 0) {
+            try {
+              video.currentTime = targetTime;
+              return;
+            } catch (_) {}
+          }
+          captureFrame();
+        });
+
+        video.addEventListener('seeked', captureFrame);
+        video.addEventListener('error', function () {
+          finish({ ok: false });
+        });
+
+        video.src = job.mediaUrl;
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,32 @@
+appId: com.museworkbench.app
+productName: Muse Workbench
+asar: true
+electronDist: ./node_modules/electron/dist
+directories:
+  output: dist
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: resources/LICENSE.muse2api
+    to: LICENSE.muse2api
+  - from: scripts/muse.mjs
+    to: bin/muse.mjs
+  - from: scripts/muse-follow.mjs
+    to: bin/muse-follow.mjs
+  - from: resources/bin/mihomo
+    to: bin/mihomo
+afterPack: ./scripts/after-pack.cjs
+mac:
+  icon: build/icon.icns
+  category: public.app-category.productivity
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  artifactName: Muse-Workbench-${version}-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - arm64
+    - target: zip
+      arch:
+        - arm64

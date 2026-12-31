@@ -1,0 +1,108 @@
+import {
+  museLimitKind, limitLabels, type DialogueContent, type DialogueProbe, type DialogueTarget, type MuseDialogue, type ProjectTask,
+} from '../../shared/collaboration';
+
+export type ReadDialogue = (target: DialogueTarget, prompt?: string) => Promise<DialogueProbe>;
+export type Subscription = {
+  root: string;
+  key: string;
+  target: DialogueTarget;
+  info: NonNullable<ProjectTask['sync']>;
+  sample?: string;
+  recorded?: string;
+  prompt?: string;
+};
+
+const plain = (s: unknown): s is string => typeof s === 'string' &&
+  !/(?:https?:\/\/|blob:|file:\/\/|www\.|\b(?:authorization|cookie|bearer|password|api[_ -]?key|token)\b|密[码碼]|验证码|驗證碼|密[钥鑰]|金鑰|パスワード|認証コード|秘密鍵)/i.test(s);
+const strings = (a: string[], max: number) =>
+  Array.isArray(a) && a.length <= max && a.every(s => plain(s) && s.length <= 240);
+
+function validContent(r: DialogueContent) {
+  return r && plain(r.text) && r.text.length <= 12000 && strings(r.options, 12) &&
+    strings(r.expires, 20) && Array.isArray(r.media) && r.media.length <= 20 &&
+    r.media.every(m => m && ['video', 'image'].includes(m.kind) && plain(m.label) && m.label.length <= 160);
+}
+
+export function validateDialogue(value: MuseDialogue) {
+  if (!value || !['reply', 'answered', 'awaiting_decision', 'needs_approval', 'approval_closed', 'request_limit', 'failed'].includes(value.state) ||
+      (value.limitKind !== undefined && !Object.hasOwn(limitLabels, value.limitKind)) ||
+      !Array.isArray(value.replies) || !value.replies.every(r => validContent(r) &&
+        ['manual', 'muse'].includes(r.source) && typeof r.at === 'string' &&
+        (r.file === undefined || typeof r.file === 'string')) ||
+      (value.approval && !strings([value.approval.file, value.approval.size, value.approval.expires], 3))) {
+    throw new Error('对话记录格式不正确，请检查回执');
+  }
+}
+
+export function manualReply(text: string, options: string[]): DialogueContent {
+  if (!text.trim()) throw new Error('请粘贴 Muse 的回复');
+  const expires = Array.from(text.matchAll(/(?:[过過]期(?:时间|時間)?|到期時間|有效期至|有效期限|有効期限|expires?(?: at| on)?)\s*[:：]?\s*\**(\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d)?(?:\s*(?:JST|GMT|UTC|CST))?)/gi), m => m[1]);
+  return { text: text.trim(), options: options.map(s => s.trim()).filter(Boolean), expires, media: [] };
+}
+
+export function stopReason(sample: DialogueProbe) {
+  if (!sample) return;
+  if ('approval' in sample) return 'Muse 正在等待授权，请在原对话决定';
+  if ('userTurn' in sample) return '原对话还有消息等待回复';
+  const kind = 'limit' in sample ? sample.kind ?? 'unknown' : museLimitKind(sample.text);
+  if (kind) return limitLabels[kind] + '，请查看原对话';
+  if ('streaming' in sample && sample.streaming) return 'Muse 正在回复';
+}
+
+export function nextDialogue(previous: MuseDialogue | undefined,
+  sample: DialogueProbe | DialogueContent, source: 'muse' | 'manual', file?: string): MuseDialogue | undefined {
+  const replies = previous?.replies ?? [];
+  if (sample && 'limit' in sample) return { state: 'request_limit', limitKind: sample.kind, replies };
+  if (sample && 'approval' in sample) {
+    const { file, size, expires } = sample.approval;
+    if (!strings([file, size, expires], 3)) throw new Error('授权提示无法识别');
+    return { state: 'needs_approval', approval: { file, size, expires }, replies };
+  }
+  if (sample && 'userTurn' in sample) {
+    return replies.length ? { state: 'answered', replies } :
+      previous?.approval ? { state: 'approval_closed', replies } : previous;
+  }
+  // 弹窗消失只代表页面不再显示它，不能据此推断允许或拒绝。
+  const idle: MuseDialogue | undefined = previous?.approval ? { state: 'approval_closed', replies } : previous;
+  if (!sample || ('streaming' in sample && sample.streaming)) return idle;
+  if (!validContent(sample)) throw new Error('请移除链接和登录信息，每条回复最多 12000 字、12 个选项');
+  const { text, options, expires, media } = sample;
+  const content = { text, options, expires, media: media.map(({ kind, label }) => ({ kind, label })) };
+  const last = replies.at(-1);
+  if (last && last.source === source && file === last.file &&
+      JSON.stringify(content) === JSON.stringify({ text: last.text, options: last.options, expires: last.expires, media: last.media })) return idle;
+  const limitKind = museLimitKind(text);
+  const failed = !media.length && !options.length && text.length < 400 &&
+    !/如果|可能|正在|[?？]|場合|処理中|\b(?:if|may|might|processing)\b/i.test(text) &&
+    /(?:生成|渲染|任[务務])失[败敗]|生成に失敗しました|(?:generation|render|job) (?:has )?failed|failed to (?:generate|render)/i.test(text);
+  return {
+    limitKind, state: limitKind ? 'request_limit' : failed ? 'failed' : options.length ? 'awaiting_decision' : 'reply',
+    replies: [...replies, { ...content, source, at: new Date().toISOString(), file }],
+  };
+}
+
+export function observe(link: Subscription, sample: DialogueProbe, task: ProjectTask) {
+  const pending = sample && 'streaming' in sample && !sample.streaming ? JSON.stringify(sample) : undefined;
+  const stable = pending && pending === link.sample;
+  link.sample = pending;
+  if (sample && 'streaming' in sample && !stable) {
+    link.info.status = sample.streaming ? '正在生成' : '核对回复中';
+    return task.muse?.approval ? nextDialogue(task.muse, null, 'muse') : task.muse;
+  }
+  link.info.status = !sample ? '暂未识别到回复' : 'userTurn' in sample ? '等待回复' : '同步中';
+  if (pending && link.recorded === pending && !task.muse?.approval) return task.muse;
+  if (stable) link.recorded = pending;
+  return nextDialogue(task.muse, sample, 'muse');
+}
+
+// 额度弹窗只说明账号状态。只有本轮明确拒绝或失败、且没有其它产出时，才能把片段派给备用账号。
+export function confirmedQuotaFailure(reply: MuseDialogue) {
+  if (reply.state !== 'request_limit' || reply.limitKind !== 'quota' ||
+      reply.replies.some(r => r.media.length || r.options.length || r.source !== 'muse' ||
+        /成功|已完成|已生成|已[产產]生|完了|生成しました|\b(?:completed|successfully|succeeded)\b/i.test(r.text))) return false;
+  const text = reply.replies.at(-1)?.text.normalize('NFKC') ?? '';
+  if (!text || text.length > 400 || museLimitKind(text) !== 'quota' ||
+      /正在|[队隊]列|排[队隊]|生成中|如果|可能|假[如設设]|[?？]|キュー|処理中|場合|\b(?:if|may|might|queued|processing|generating|rendering)\b/i.test(text)) return false;
+  return /(?:生成|任[务務]|[请請]求|渲染)(?:并|並)?(?:未(?:能)?|[没沒]有)(?:[启啟][动動]|[开開]始|提交)|(?:生成|渲染|任[务務])失[败敗]|生成(?:に失敗|を開始でき|できませんでした)|(?:generation|render|job|request) (?:has |was |did |could )?(?:failed|not (?:start|submitted))|failed to (?:generate|start)/i.test(text);
+}

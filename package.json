@@ -1,0 +1,51 @@
+{
+  "name": "muse-workbench",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "i91h1r",
+  "description": "macOS Apple Silicon multi-account desktop workbench for muse.ai with isolated mihomo per-node routing, headless protocol production, multi-CLI agent orchestration, and unified local asset library",
+  "homepage": "https://github.com/i91h1r/muse-workbench#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/i91h1r/muse-workbench.git"
+  },
+  "bugs": {
+    "url": "https://github.com/i91h1r/muse-workbench/issues"
+  },
+  "private": true,
+  "trustedDependencies": [
+    "electron",
+    "esbuild"
+  ],
+  "main": "./out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "test": "vitest run",
+    "fetch:mihomo": "bun run scripts/fetch-mihomo.ts",
+    "package:mac": "electron-vite build && electron-builder --mac --arm64"
+  },
+  "dependencies": {
+    "js-yaml": "^4.1.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "electron-vite": "^3.1.0",
+    "tailwindcss": "^4.0.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.0"
+  }
+}

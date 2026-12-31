@@ -1,0 +1,11 @@
+node_modules/
+out/
+dist/
+resources/bin/mihomo
+.DS_Store
+**/.DS_Store
+*.log
+.superpowers/
+.muse-workbench-capabilities.json
+.muse-cli-resume-*.json
+
