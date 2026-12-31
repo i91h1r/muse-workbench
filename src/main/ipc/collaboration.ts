@@ -2,10 +2,16 @@ import { join } from 'node:path';
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import { realpath } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CliWorkerKind, DeskAction, DialogueTarget, DialogueProbe, SendResult } from '../../shared/collaboration';
+import type { CliWorkerKind, CustomAgentRuleTarget, DeskAction, DialogueTarget, DialogueProbe, SendResult } from '../../shared/collaboration';
 import type { WorkspaceWindowManager } from '../browser/windowManager';
 import { IPC_CHANNELS } from '../../shared/ipc';
-import { inspectAgentEnvSync, syncAgentEnvironment, unsyncAgentEnvironment } from '../collaboration/agentEnvSync';
+import {
+  inspectAgentEnvSync,
+  normalizeCustomRuleTargets,
+  removeCustomRuleTargetBlock,
+  syncAgentEnvironment,
+  unsyncAgentEnvironment,
+} from '../collaboration/agentEnvSync';
 import { message } from '../collaboration/files';
 import type { PoolHost } from '../collaboration/pool';
 import { ProjectDesk } from '../collaboration/projects';
@@ -89,6 +95,26 @@ export function registerProjectDesk(
     return readDialogue(target);
   });
 
+  const CUSTOM_RULE_TARGETS_KEY = 'muse-custom-agent-rule-targets';
+  const loadCustomRuleTargets = (): CustomAgentRuleTarget[] => {
+    try {
+      const row = db.prepare('SELECT value FROM settings WHERE key=?').get(CUSTOM_RULE_TARGETS_KEY) as { value?: string } | undefined;
+      if (!row?.value) return [];
+      const parsed = JSON.parse(row.value);
+      return normalizeCustomRuleTargets(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return [];
+    }
+  };
+  const saveCustomRuleTargets = (targets: CustomAgentRuleTarget[]): CustomAgentRuleTarget[] => {
+    const normalized = normalizeCustomRuleTargets(targets);
+    db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(
+      CUSTOM_RULE_TARGETS_KEY,
+      JSON.stringify(normalized),
+    );
+    return normalized;
+  };
+
   // 收件与用户操作排同一队列，避免定时扫描覆盖正在交回的状态。
   const resolveCliPath = () =>
     app.isPackaged ? join(process.resourcesPath, 'bin/muse.mjs') : join(app.getAppPath(), 'scripts/muse.mjs');
@@ -117,18 +143,46 @@ export function registerProjectDesk(
           }
           case 'unroute': desk.unroute(action.root, action.tabId); break;
           case 'reveal': desk.reveal(action.root, action.key); break;
+          case 'decide_approval':
+            await desk.decideApproval(action.root, action.key, action.decision, action.approvalId);
+            break;
           case 'pool': await desk.setPool(action.root, action.settings); break;
           case 'cli_workers': await desk.setCliWorkers(action.root, action.workers); break;
           case 'cli_resume': desk.resumeCliWorker(action.worker); break;
           case 'cli_pause': await desk.pauseCliWorker(action.worker, action.reason); break;
           case 'sync_env': {
             const roots = action.root ? [action.root, ...desk.projectRoots()] : desk.projectRoots();
-            await syncAgentEnvironment({ cliPath, projectRoots: [...new Set(roots)] });
+            await syncAgentEnvironment({
+              cliPath,
+              projectRoots: [...new Set(roots)],
+              customTargets: loadCustomRuleTargets(),
+            });
             break;
           }
           case 'unsync_env':
-            await unsyncAgentEnvironment({ cliPath, projectRoots: desk.projectRoots() });
+            await unsyncAgentEnvironment({
+              cliPath,
+              projectRoots: desk.projectRoots(),
+              customTargets: loadCustomRuleTargets(),
+            });
             break;
+          case 'save_custom_rule_targets': {
+            const prev = loadCustomRuleTargets();
+            const next = saveCustomRuleTargets(action.targets);
+            const nextPaths = new Set(next.map((t) => t.path));
+            for (const old of prev) {
+              if (!nextPaths.has(old.path)) {
+                await removeCustomRuleTargetBlock(old.path).catch(() => undefined);
+              }
+            }
+            const roots = action.root ? [action.root, ...desk.projectRoots()] : desk.projectRoots();
+            await syncAgentEnvironment({
+              cliPath,
+              projectRoots: [...new Set(roots)],
+              customTargets: next,
+            });
+            break;
+          }
           case 'agents': desk.setAgents(action.root, action.agents); break;
           case 'review': await desk.review(action); break;
           case 'update': await desk.update(action.root, action.key, action.update); break;
@@ -144,7 +198,11 @@ export function registerProjectDesk(
         );
         if (disposed) return state;
         state.cliPath = cliPath;
-        state.envSync = await inspectAgentEnvSync({ cliPath, projectRoots: desk.projectRoots() }).catch(() => undefined);
+        state.envSync = await inspectAgentEnvSync({
+          cliPath,
+          projectRoots: desk.projectRoots(),
+          customTargets: loadCustomRuleTargets(),
+        }).catch(() => undefined);
         const signature = JSON.stringify(state);
         const win = getWindow();
         if (signature !== last && win && !win.isDestroyed()) {

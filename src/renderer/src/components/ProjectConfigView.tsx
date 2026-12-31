@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Link2,
   Play,
+  Plus,
   Power,
   RefreshCw,
   Search,
@@ -27,6 +28,7 @@ import {
   type CliWorkerKind,
   type CliWorkerMode,
   type CliWorkersSettings,
+  type CustomAgentRuleTarget,
   type DeskAction,
   type DeskState,
   type MemberInfo,
@@ -196,6 +198,9 @@ export function ProjectConfigView({
   const [savingCli, setSavingCli] = useState(false);
   const [resumingWorker, setResumingWorker] = useState<CliWorkerKind | null>(null);
   const [syncingEnv, setSyncingEnv] = useState(false);
+  const [addingCustomRule, setAddingCustomRule] = useState(false);
+  const [customRuleLabel, setCustomRuleLabel] = useState('');
+  const [customRulePath, setCustomRulePath] = useState('');
 
   useEffect(() => {
     setCliDraft(normalizeCliDraft(project.cliWorkers));
@@ -311,22 +316,27 @@ export function ProjectConfigView({
 
   const envSync = desk.envSync;
   const projectGuideState = envSync?.projectGuides[project.root];
+  const projectAgentsMdState = envSync?.projectAgentsMd?.[project.root];
   const allTargetsSynced =
     envSync?.cliWrapperState === 'synced' &&
     envSync.targets.every((t) => t.state === 'synced') &&
     projectGuideState !== 'upgradeable' &&
-    projectGuideState !== 'missing';
+    projectGuideState !== 'missing' &&
+    projectAgentsMdState !== 'outdated' &&
+    projectAgentsMdState !== 'missing';
   const anyEnvSynced =
     envSync?.cliWrapperState === 'synced' ||
     envSync?.cliWrapperState === 'outdated' ||
-    Boolean(envSync?.targets.some((t) => t.state !== 'missing'));
+    Boolean(envSync?.targets.some((t) => t.state !== 'missing')) ||
+    projectAgentsMdState === 'synced' ||
+    projectAgentsMdState === 'outdated';
 
   const handleSyncEnv = async () => {
     setSyncingEnv(true);
     try {
       await run(
         { type: 'sync_env', root: project.root },
-        '已同步全局命令 muse-workbench、4 家 Agent 防失忆规则与项目协议',
+        '已同步全局命令 muse-workbench、项目通用 AGENTS.md 与全部已配置 Agent 规则',
       );
     } catch (e) {
       fail(e);
@@ -340,10 +350,51 @@ export function ProjectConfigView({
     try {
       await run(
         { type: 'unsync_env' },
-        '已移除全局命令与 4 家 Agent 规则块（你原有的其他规则保持不变）',
+        '已移除全局命令、项目 AGENTS.md 标记块与所有 Agent 规则块（你原有的其他规则保持不变）',
       );
     } catch (e) {
       fail(e);
+    } finally {
+      setSyncingEnv(false);
+    }
+  };
+
+  const handleAddCustomRuleTarget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const label = customRuleLabel.trim();
+    const path = customRulePath.trim();
+    if (!label || !path) return;
+    setSyncingEnv(true);
+    try {
+      const existing: CustomAgentRuleTarget[] = envSync?.customTargets ?? [];
+      await run(
+        {
+          type: 'save_custom_rule_targets',
+          root: project.root,
+          targets: [...existing, { id: `custom-${Date.now()}`, label, path }],
+        },
+        `已添加并同步 ${label} 规则路径`,
+      );
+      setCustomRuleLabel('');
+      setCustomRulePath('');
+      setAddingCustomRule(false);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setSyncingEnv(false);
+    }
+  };
+
+  const handleRemoveCustomRuleTarget = async (targetId: string, label: string) => {
+    setSyncingEnv(true);
+    try {
+      const next = (envSync?.customTargets ?? []).filter((t) => t.id !== targetId);
+      await run(
+        { type: 'save_custom_rule_targets', root: project.root, targets: next },
+        `已移除 ${label} 规则路径并清理标记块`,
+      );
+    } catch (err) {
+      fail(err);
     } finally {
       setSyncingEnv(false);
     }
@@ -995,7 +1046,7 @@ export function ProjectConfigView({
             </div>
 
             <p className="text-[11.5px] leading-5 text-[#646A87]">
-              安装固定命令 <code>muse-workbench</code> 并向 4 家 Agent 全局规则安全写入带标记的自动发现块（内置防套娃锁，不覆盖原有规则），换新对话或压缩上下文也不再漏用协作。
+              安装固定命令 <code>muse-workbench</code>，自动维护项目通用 <code>AGENTS.md</code> 与本机各 Agent 全局规则（支持自由增删任意新 Agent 规则路径，内置防套娃锁且不覆盖原有内容）。
             </p>
 
             <div className="space-y-1.5 text-[11.5px]">
@@ -1035,16 +1086,100 @@ export function ProjectConfigView({
                     className="rounded-[12px] bg-white/85 border border-[#7060CA]/10 px-2.5 py-1.5 flex items-center justify-between gap-1.5"
                   >
                     <span className="font-semibold text-[#3B405D] truncate">{t.label}</span>
-                    <span
-                      className={`text-[10.5px] font-bold shrink-0 ${
-                        t.state === 'synced' ? 'text-[#0E735F]' : 'text-[#8C5B10]'
-                      }`}
-                    >
-                      {t.state === 'synced' ? '已同步' : t.state === 'outdated' ? '待更新' : '未同步'}
-                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span
+                        className={`text-[10.5px] font-bold ${
+                          t.state === 'synced' ? 'text-[#0E735F]' : 'text-[#8C5B10]'
+                        }`}
+                      >
+                        {t.state === 'synced' ? '已同步' : t.state === 'outdated' ? '待更新' : '未同步'}
+                      </span>
+                      {t.custom && (
+                        <button
+                          type="button"
+                          disabled={syncingEnv}
+                          title={`移除 ${t.label}`}
+                          onClick={() => void handleRemoveCustomRuleTarget(t.id, t.label)}
+                          className="text-[#858BA7] hover:text-[#B8204B] p-0.5 rounded"
+                        >
+                          <X size={11} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
+
+              {addingCustomRule ? (
+                <form
+                  onSubmit={(e) => void handleAddCustomRuleTarget(e)}
+                  className="rounded-[12px] bg-[#F5F4FD] p-2.5 space-y-2 border border-[#7060CA]/15"
+                >
+                  <div className="grid grid-cols-1 gap-1.5">
+                    <input
+                      type="text"
+                      value={customRuleLabel}
+                      onChange={(e) => setCustomRuleLabel(e.target.value)}
+                      placeholder="Agent 名称（如 Cursor / OpenCode / Windsurf）"
+                      className="w-full rounded-[9px] bg-white px-2.5 py-1.5 text-[11.5px] text-[#1A1B2E] border border-[#7060CA]/15 outline-none focus:border-[#6E5FF2]"
+                    />
+                    <input
+                      type="text"
+                      value={customRulePath}
+                      onChange={(e) => setCustomRulePath(e.target.value)}
+                      placeholder="规则文件路径（如 ~/.config/opencode/AGENTS.md）"
+                      className="w-full rounded-[9px] bg-white px-2.5 py-1.5 text-[11.5px] font-mono text-[#1A1B2E] border border-[#7060CA]/15 outline-none focus:border-[#6E5FF2]"
+                    />
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAddingCustomRule(false);
+                        setCustomRuleLabel('');
+                        setCustomRulePath('');
+                      }}
+                      className="text-[11px] font-semibold text-[#6C7290] hover:text-[#1A1B2E] px-2 py-1"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={syncingEnv || !customRuleLabel.trim() || !customRulePath.trim()}
+                      className="project-pill btn-iris-pill !h-7 !px-3 !text-[11px] disabled:opacity-50"
+                    >
+                      保存并同步
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  disabled={syncingEnv}
+                  onClick={() => setAddingCustomRule(true)}
+                  className="w-full rounded-[11px] border border-dashed border-[#7060CA]/25 px-2.5 py-1.5 text-[11px] font-semibold text-[#5E52C7] hover:bg-[#F5F4FD] transition flex items-center justify-center gap-1"
+                >
+                  <Plus size={12} />
+                  添加其他 Agent 全局规则路径
+                </button>
+              )}
+
+              {projectAgentsMdState && (
+                <div className="rounded-[12px] bg-[#F5F4FD] px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="text-[#595F7D] truncate">本项目通用 AGENTS.md（适配任意 Agent）</span>
+                  <span
+                    className={`font-bold shrink-0 ${
+                      projectAgentsMdState === 'synced' ? 'text-[#0E735F]' : 'text-[#8C5B10]'
+                    }`}
+                  >
+                    {projectAgentsMdState === 'synced'
+                      ? '已同步'
+                      : projectAgentsMdState === 'outdated'
+                        ? '待更新'
+                        : '待写入'}
+                  </span>
+                </div>
+              )}
 
               {projectGuideState && (
                 <div className="rounded-[12px] bg-[#F5F4FD] px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
@@ -1059,7 +1194,7 @@ export function ProjectConfigView({
                     }`}
                   >
                     {projectGuideState === 'latest'
-                      ? '最新 0.9 协议'
+                      ? '最新协议'
                       : projectGuideState === 'upgradeable'
                         ? '旧版 · 点同步自动升级'
                         : projectGuideState === 'custom'

@@ -893,6 +893,28 @@ export function ProjectsView({
                                   ? () => void onAccount(matchedPoolAccount.id).catch(fail)
                                   : undefined
                           }
+                          onDecideApproval={
+                            task.pool === 'accounts'
+                              ? async (decision, approvalId) => {
+                                  try {
+                                    await run(
+                                      {
+                                        type: 'decide_approval',
+                                        root: project.root,
+                                        key: task.key,
+                                        decision,
+                                        approvalId,
+                                      },
+                                      decision === 'allow_once'
+                                        ? '已通过纯协议批准授权，正在继续跟踪成品'
+                                        : '已通过纯协议拒绝该授权请求',
+                                    );
+                                  } catch (err) {
+                                    fail(err);
+                                  }
+                                }
+                              : undefined
+                          }
                           stop={() =>
                             void run(
                               { type: 'sync', root: project.root, key: task.key },

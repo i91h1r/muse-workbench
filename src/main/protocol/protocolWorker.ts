@@ -11,13 +11,18 @@ import {
   MuseProtocolProxyError,
   MuseProtocolRateLimitError,
   ONE_TAP_COOKIE,
+  parseSentinelApprovalsResponse,
   type HatchNoiseClientOptions,
+  type SentinelApprovalDecisionOption,
+  type SentinelApprovalItem,
 } from './noiseClient';
 
 const INLINE_TOTAL_BUDGET_BYTES = 7 * 1024 * 1024;
 const PROTOCOL_MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
 const PRESENTATION_GRACE_MS = 35_000;
 const IDLE_TEXT_REPLY_GRACE_MS = 6_000;
+const SENTINEL_POLL_ACTIVE_MS = 3_000;
+const SENTINEL_POLL_BG_MS = 10_000;
 
 export interface ProtocolClientLike {
   capabilities: string[];
@@ -28,6 +33,7 @@ export interface ProtocolClientLike {
     reqPath: string,
     body?: object,
     timeoutMs?: number,
+    service?: number,
   ): Promise<{ status: number; body: Buffer; headers?: Record<string, string> }>;
   drainEvents(): Array<Record<string, unknown>>;
   uploadFileRef(
@@ -36,6 +42,16 @@ export interface ProtocolClientLike {
     filename: string,
   ): Promise<{ type: 'file_ref'; mime_type: string; path: string; filename: string }>;
   downloadBytes(resourcePath: string, maxBytes?: number): Promise<Uint8Array>;
+  listPendingApprovals?(timeoutMs?: number): Promise<SentinelApprovalItem[]>;
+  decideApproval?(
+    approvalId: string,
+    decision: 'allow_once' | 'deny',
+    opts?: {
+      expectedMessageRevision?: number | string;
+      decisionOptions?: SentinelApprovalDecisionOption[];
+    },
+    timeoutMs?: number,
+  ): Promise<{ ok: boolean; status: number }>;
   isClosed(): boolean;
   getDisconnectError(): Error | null;
   close(): void;
@@ -304,7 +320,10 @@ function parseApprovalPayload(payload: Record<string, unknown>): PublicUpload {
     src.expires ?? src.expires_in ?? src.expiry ?? src.ttl ?? args?.expires ?? args?.expires_in,
     60,
   );
-  return { file: fileText, size, expires };
+  const rawId = src.approval_id ?? src.id ?? payload.approval_id ?? payload.id;
+  const approvalId =
+    typeof rawId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(rawId.trim()) ? rawId.trim() : undefined;
+  return { file: fileText, size, expires, ...(approvalId ? { approvalId } : {}) };
 }
 
 /**
@@ -414,10 +433,14 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   let submittedAt = 0;
   const seenSeq = new Set<string | number>();
   const baselinePaths = new Set<string>();
+  const baselineApprovalIds = new Set<string>();
   const textParts: string[] = [];
   const candidates: GeneratedMediaCandidate[] = [];
   const extractedOptions: string[] = [];
   let pendingApproval: PublicUpload | null = null;
+  let pendingSentinelApprovals: SentinelApprovalItem[] = [];
+  let lastSentinelPollAt = 0;
+  let sentinelDirty = false;
   let sawTurnStarted = false;
   let sawToolOrPlaceholder = false;
   let subagentActive = false;
@@ -525,6 +548,9 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     candidates.length = 0;
     extractedOptions.length = 0;
     pendingApproval = null;
+    pendingSentinelApprovals = [];
+    lastSentinelPollAt = 0;
+    sentinelDirty = false;
     sawTurnStarted = false;
     sawToolOrPlaceholder = false;
     subagentActive = false;
@@ -541,6 +567,64 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     terminalRetryAt = undefined;
     selectedResourcePath = null;
     settledSample = null;
+  };
+
+  const toPublicUploadFromSentinel = (items: SentinelApprovalItem[]): PublicUpload | null => {
+    if (!items.length) return null;
+    const first = items[0]!;
+    return {
+      file: first.file || first.title || 'Muse 正在等待授权确认',
+      size: first.size || '',
+      expires: first.expires || '',
+      approvalId: first.id,
+      ...(first.title ? { title: first.title } : {}),
+      ...(first.summary ? { summary: first.summary } : {}),
+      ...(items.length > 1 ? { pendingCount: items.length } : {}),
+      ...(client?.decideApproval ? { canDecide: true } : {}),
+    };
+  };
+
+  const markApprovalCleared = () => {
+    const hadApproval = pendingApproval !== null || pendingSentinelApprovals.length > 0;
+    pendingApproval = null;
+    pendingSentinelApprovals = [];
+    if (hadApproval) {
+      // 授权刚解决后重置静默宽限起点，防止用户审批耗时超过宽限期导致 read() 误判无成片退出
+      if (done) doneAt = Date.now();
+      idleSince = 0;
+      sawExplicitIdle = false;
+    }
+  };
+
+  const applySentinelList = (rows: SentinelApprovalItem[], authoritative = false) => {
+    const active = rows.filter(
+      (item) =>
+        !baselineApprovalIds.has(item.id) ||
+        (item.requestedAtMs !== undefined && submittedAt > 0 && item.requestedAtMs >= submittedAt - 5_000),
+    );
+    pendingSentinelApprovals = active;
+    if (active.length > 0) {
+      pendingApproval = toPublicUploadFromSentinel(active);
+      subagentActive = false;
+      rootTaskActive = false;
+    } else if (authoritative && pendingApproval?.approvalId) {
+      markApprovalCleared();
+    }
+  };
+
+  const refreshSentinelApprovals = async (force = false) => {
+    if (!client || client.isClosed() || !client.listPendingApprovals || !submitted) return;
+    const now = Date.now();
+    const minInterval = pendingApproval ? SENTINEL_POLL_ACTIVE_MS : SENTINEL_POLL_BG_MS;
+    if (!force && !sentinelDirty && now - lastSentinelPollAt < minInterval) return;
+    sentinelDirty = false;
+    lastSentinelPollAt = now;
+    try {
+      const rows = await client.listPendingApprovals(5_000);
+      applySentinelList(rows, true);
+    } catch {
+      // Sentinel 为可选服务，临时不可用或超时绝不中断主聊天跟踪
+    }
   };
 
   const ingestEvents = () => {
@@ -582,17 +666,29 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       const ours = deviceId === null || deviceId === nodeId;
 
       if (ours) {
+        if (name.toLowerCase() === 'approvals.snapshot') {
+          const snapshotItems = parseSentinelApprovalsResponse(p);
+          applySentinelList(snapshotItems, true);
+          sentinelDirty = true;
+          continue;
+        }
         const approvalEvt = extractApprovalFromEvent(name, p);
         if (approvalEvt?.kind === 'requested') {
-          // 保留信息更具体的授权详情，避免无文件名的 agent.status 覆盖具体文件名
-          if (!pendingApproval || (!pendingApproval.size && approvalEvt.approval.size) ||
-              (pendingApproval.file === 'Muse 正在等待授权确认' && approvalEvt.approval.file !== 'Muse 正在等待授权确认')) {
-            pendingApproval = approvalEvt.approval;
+          const enriched: PublicUpload = {
+            ...approvalEvt.approval,
+            ...(approvalEvt.approval.approvalId && client?.decideApproval ? { canDecide: true } : {}),
+          };
+          // 保留信息更具体的授权详情，避免无文件名的 agent.status 覆盖具体文件名或 Sentinel 真实 ID
+          if (!pendingApproval || (!pendingApproval.approvalId && enriched.approvalId) ||
+              (!pendingApproval.approvalId && !pendingApproval.size && enriched.size) ||
+              (!pendingApproval.approvalId && pendingApproval.file === 'Muse 正在等待授权确认' && enriched.file !== 'Muse 正在等待授权确认')) {
+            pendingApproval = enriched;
           }
+          sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
         } else if (approvalEvt?.kind === 'cleared') {
-          pendingApproval = null;
+          markApprovalCleared();
         }
       }
 
@@ -600,10 +696,14 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         const code = String(p.activity_code ?? p.status ?? '').toLowerCase();
         const subCount = Number(p.count ?? 0);
         if (APPROVAL_EVENT_RE.test(code)) {
+          sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
         } else if (code === 'waiting_for_subagents' || subCount > 0) {
-          pendingApproval = null;
+          if (pendingApproval) {
+            markApprovalCleared();
+            sentinelDirty = true;
+          }
           sawToolOrPlaceholder = true;
           subagentActive = true;
           rootTaskActive = true;
@@ -611,7 +711,10 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           idleSince = 0;
           progress = Math.max(progress, 60);
         } else if (ACTIVE_ACTIVITY_RE.test(code)) {
-          pendingApproval = null;
+          if (pendingApproval) {
+            markApprovalCleared();
+            sentinelDirty = true;
+          }
           sawToolOrPlaceholder = true;
           rootTaskActive = true;
           sawExplicitIdle = false;
@@ -631,10 +734,14 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         const taskStatus = String(p.status ?? '').toLowerCase();
         if (isRoot) sawRootTaskStatus = true;
         if (APPROVAL_EVENT_RE.test(taskStatus)) {
+          sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
         } else if (activeSub > 0) {
-          pendingApproval = null;
+          if (pendingApproval) {
+            markApprovalCleared();
+            sentinelDirty = true;
+          }
           sawToolOrPlaceholder = true;
           subagentActive = true;
           rootTaskActive = true;
@@ -642,7 +749,10 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           idleSince = 0;
           progress = Math.max(progress, 60);
         } else if (taskStatus === 'running' || taskStatus === 'pending_init') {
-          pendingApproval = null;
+          if (pendingApproval) {
+            markApprovalCleared();
+            sentinelDirty = true;
+          }
           sawToolOrPlaceholder = true;
           if (isRoot) {
             rootTaskActive = true;
@@ -814,6 +924,15 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
 
       // 提交前先排空订阅回放的历史事件与旧成品路径，杜绝把账号以往旧视频误当成本次新成片
       snapshotHistoricalBaseline(activeClient);
+      baselineApprovalIds.clear();
+      if (activeClient.listPendingApprovals) {
+        try {
+          const existingApprovals = await activeClient.listPendingApprovals(4_000);
+          for (const item of existingApprovals) baselineApprovalIds.add(item.id);
+        } catch {
+          // ignore Sentinel baseline probe errors
+        }
+      }
       nodeId = crypto.randomUUID();
       try {
         const res = await activeClient.request(
@@ -864,6 +983,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       const matching = candidates.filter((c) => c.kind === expectKind);
       if (matching.length > 0 && (presentationReady || done)) {
         pendingApproval = null;
+        pendingSentinelApprovals = [];
         if (!selectedResourcePath || !settledSample) {
           selectedResourcePath = matching[matching.length - 1]!.path;
           const sanitized = sanitizeProtocolSampleText(textParts.join(''));
@@ -882,6 +1002,8 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           sample: settledSample,
         };
       }
+
+      await refreshSentinelApprovals(false);
 
       if (pendingApproval) {
         return {
@@ -986,6 +1108,56 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       // 成片已出但 WS 瞬断时自动重连取回沙箱成片，避免 3 次重试打在已关闭连接上浪费成片
       const activeClient = client && !client.isClosed() ? client : await ensureClient();
       return activeClient.downloadBytes(selectedResourcePath, 128 * 1024 * 1024);
+    },
+
+    async decideApproval(decision: 'allow_once' | 'deny', approvalId?: string) {
+      if (fallbackWorker?.decideApproval) {
+        return fallbackWorker.decideApproval(decision, approvalId);
+      }
+      const activeClient = client && !client.isClosed() ? client : await ensureClient();
+      if (!activeClient.decideApproval) {
+        throw new Error('当前协议通道暂不支持卡片直批，请点击「去 Muse 授权」在原页处理');
+      }
+      if (
+        pendingSentinelApprovals.length === 0 ||
+        (approvalId && !pendingSentinelApprovals.some((item) => item.id === approvalId))
+      ) {
+        await refreshSentinelApprovals(true);
+      }
+      const targets: SentinelApprovalItem[] = approvalId
+        ? pendingSentinelApprovals.filter((item) => item.id === approvalId)
+        : [...pendingSentinelApprovals];
+      if (targets.length === 0 && approvalId) {
+        targets.push({
+          id: approvalId,
+          title: 'Muse 授权确认',
+          summary: '',
+          file: '',
+          size: '',
+          expires: '',
+          decisionOptions: [{ kind: 'allow_once' }, { kind: 'deny' }],
+        });
+      }
+      if (targets.length === 0) {
+        pendingApproval = null;
+        return { decided: 0, remaining: 0 };
+      }
+      let decided = 0;
+      for (const item of targets) {
+        const res = await activeClient.decideApproval(item.id, decision, {
+          expectedMessageRevision: item.messageRevision,
+          decisionOptions: item.decisionOptions,
+        });
+        if (!res.ok && res.status !== 404 && res.status !== 409) {
+          throw new Error(`Muse 审批提交失败 (HTTP ${res.status})，请重试或去 Muse 原页处理`);
+        }
+        decided += 1;
+      }
+      await refreshSentinelApprovals(true);
+      if (pendingSentinelApprovals.length === 0) {
+        markApprovalCleared();
+      }
+      return { decided, remaining: pendingSentinelApprovals.length };
     },
 
     canReveal() {

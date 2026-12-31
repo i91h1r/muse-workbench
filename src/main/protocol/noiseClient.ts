@@ -16,8 +16,279 @@ import {
   FrameReassembler,
   MAX_PLAINTEXT_FRAME,
   SERVICE_DAEMON,
+  SERVICE_SENTINEL,
   type ProtoHeader,
 } from './hatchProto';
+
+export interface SentinelApprovalDecisionOption {
+  kind: string;
+  label?: string;
+  scope?: string;
+}
+
+export interface SentinelApprovalItem {
+  id: string;
+  title: string;
+  summary: string;
+  file: string;
+  size: string;
+  expires: string;
+  requestedAtMs?: number;
+  expiresAtMs?: number;
+  messageRevision?: number | string;
+  decisionOptions: SentinelApprovalDecisionOption[];
+}
+
+const TERMINAL_APPROVAL_STATUSES = new Set([
+  'approved',
+  'allowed',
+  'denied',
+  'rejected',
+  'timed_out',
+  'expired',
+  'cancelled',
+  'canceled',
+  'resolved',
+  'decided',
+]);
+
+function sanitizeSentinelText(raw: unknown, maxLen = 220): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/(?:https?:\/\/|blob:|file:\/\/|www\.)\S+/gi, '[链接已省略]')
+    .replace(
+      /\b(?:authorization|cookie|bearer|password|api[_ -]?key|token)\b|密[码碼]|验证码|驗證碼|密[钥鑰]|金鑰|パスワード|認証コード|秘密鍵/gi,
+      '[已脱敏]',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+}
+
+function formatSentinelSize(val: unknown): string {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    if (val >= 1024 * 1024) return `${(val / (1024 * 1024)).toFixed(1)} MB`;
+    if (val >= 1024) return `${Math.round(val / 1024)} KB`;
+    return `${val} B`;
+  }
+  return sanitizeSentinelText(val, 40);
+}
+
+function firstNonEmptyString(...values: unknown[]): string {
+  for (const v of values) {
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+function asObj(val: unknown): Record<string, unknown> | undefined {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : undefined;
+}
+
+function parseSentinelDecisionOptions(record: Record<string, unknown>): SentinelApprovalDecisionOption[] {
+  const list = record.decision_options ?? record.options;
+  if (!Array.isArray(list) || list.length === 0) {
+    return [{ kind: 'allow_once' }, { kind: 'deny' }];
+  }
+  const out: SentinelApprovalDecisionOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of list) {
+    if (typeof entry === 'string') {
+      const kind = entry.trim();
+      if (kind && !seen.has(kind)) {
+        seen.add(kind);
+        out.push({ kind });
+      }
+      continue;
+    }
+    const obj = asObj(entry);
+    if (!obj) continue;
+    const kind = firstNonEmptyString(obj.kind, obj.decision, obj.value, obj.id);
+    if (!kind) continue;
+    const labelObj = asObj(obj.label);
+    const scope = firstNonEmptyString(
+      obj.scope,
+      obj.always_scope,
+      obj.allow_always_scope,
+      labelObj?.scope,
+      labelObj?.always_scope,
+    );
+    const label = firstNonEmptyString(obj.label_text, obj.text, obj.title, labelObj?.text);
+    const dedupKey = `${kind}:${scope}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push({
+      kind,
+      ...(label ? { label } : {}),
+      ...(scope ? { scope } : {}),
+    });
+  }
+  return out.length > 0 ? out : [{ kind: 'allow_once' }, { kind: 'deny' }];
+}
+
+function extractRowsFromDisplay(display: Record<string, unknown> | undefined): Array<{ label: string; value: string }> {
+  const rows: Array<{ label: string; value: string }> = [];
+  if (!display) return rows;
+  const previewDoc = asObj(display.request_preview_document);
+  const blocks = Array.isArray(previewDoc?.blocks) ? previewDoc!.blocks : [];
+  for (const block of blocks) {
+    const bObj = asObj(block);
+    const bRows = Array.isArray(bObj?.rows) ? bObj!.rows : [];
+    for (const r of bRows) {
+      const rObj = asObj(r);
+      const label = firstNonEmptyString(rObj?.label, rObj?.key, rObj?.name);
+      const value = firstNonEmptyString(rObj?.value, rObj?.text);
+      if (label && value) rows.push({ label, value });
+    }
+  }
+  const detailRows = Array.isArray(display.detail_rows) ? display.detail_rows : [];
+  for (const r of detailRows) {
+    const rObj = asObj(r);
+    const label = firstNonEmptyString(rObj?.label, rObj?.key, rObj?.name);
+    const value = firstNonEmptyString(rObj?.value, rObj?.text);
+    if (label && value) rows.push({ label, value });
+  }
+  return rows;
+}
+
+/**
+ * 解析 Sentinel GET /approvals 或 approvals.snapshot 中的活跃待审批列表（严格过滤终态、过期与敏感信息）。
+ */
+export function parseSentinelApprovalsResponse(raw: unknown, nowMs = Date.now()): SentinelApprovalItem[] {
+  const root = asObj(raw);
+  if (!root) return [];
+  const rawList =
+    (Array.isArray(root.pending_approvals) ? root.pending_approvals : null) ??
+    (Array.isArray(root.pending) ? root.pending : null) ??
+    (Array.isArray(root.approvals) ? root.approvals : null) ??
+    (root.approval_id || root.id ? [root] : []);
+
+  const latestById = new Map<string, { stamp: number; rec: Record<string, unknown> }>();
+  for (const entry of rawList) {
+    const wrapped = asObj(entry);
+    const rec = asObj(wrapped?.approval) ?? wrapped;
+    if (!rec) continue;
+    const id = firstNonEmptyString(rec.approval_id, rec.id);
+    if (!id || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) continue;
+    const stamp = typeof rec.requested_at_ms === 'number' && Number.isFinite(rec.requested_at_ms)
+      ? rec.requested_at_ms
+      : 0;
+    const existing = latestById.get(id);
+    if (!existing || stamp >= existing.stamp) {
+      latestById.set(id, { stamp, rec });
+    }
+  }
+
+  const out: SentinelApprovalItem[] = [];
+  const ordered = [...latestById.values()].sort((a, b) => a.stamp - b.stamp);
+  for (const { rec } of ordered) {
+    const status = firstNonEmptyString(rec.status).toLowerCase();
+    if (status && TERMINAL_APPROVAL_STATUSES.has(status)) continue;
+    if (!status && (firstNonEmptyString(rec.decision) || rec.decided_at_ms)) continue;
+    const expiresAtMs =
+      typeof rec.request_expires_at_ms === 'number'
+        ? rec.request_expires_at_ms
+        : typeof rec.expires_at_ms === 'number'
+          ? rec.expires_at_ms
+          : undefined;
+    if (expiresAtMs !== undefined && expiresAtMs > 0 && expiresAtMs <= nowMs) continue;
+
+    const id = firstNonEmptyString(rec.approval_id, rec.id);
+    const display = asObj(rec.display);
+    const question = asObj(display?.permission_question) ?? asObj(rec.permission_question);
+    const payload = asObj(rec.payload);
+    const args = asObj(rec.args) ?? asObj(payload?.args);
+    const rows = extractRowsFromDisplay(display);
+
+    const rowMatch = (re: RegExp) => rows.find((r) => re.test(r.label))?.value ?? '';
+    const rawFile = firstNonEmptyString(
+      rowMatch(/^(?:file|filename|file\s*name|文件|文件名|檔案|ファイル)$/i),
+      rec.file,
+      rec.filename,
+      rec.file_name,
+      rec.path,
+      args?.file,
+      args?.filename,
+      args?.path,
+      payload?.file,
+      payload?.filename,
+      payload?.path,
+    );
+    const rawTitle = firstNonEmptyString(
+      question?.text,
+      question?.title,
+      display?.title,
+      rec.summary_title,
+      display?.action_description,
+      rec.action_description,
+      display?.action_label,
+      rec.action_label,
+      display?.display_name,
+      rec.display_name,
+      rec.title,
+    );
+    const rawSummary = firstNonEmptyString(
+      display?.purpose_summary,
+      display?.short_explanation,
+      rec.purpose_summary,
+      rec.short_explanation,
+      display?.scope_summary,
+      rec.description,
+    );
+    const rawSize =
+      rowMatch(/^(?:size|file\s*size|大小|尺寸|サイズ)$/i) ||
+      rec.size ||
+      rec.file_size ||
+      rec.bytes ||
+      args?.size ||
+      payload?.size;
+    const rawExpires = firstNonEmptyString(
+      rowMatch(/^(?:expires?|expiry|ttl|有效期|有效期限|有効期限|到期)$/i),
+      rec.expires,
+      rec.expires_in,
+      rec.expiry,
+      rec.ttl,
+      args?.expires,
+      args?.expires_in,
+    );
+
+    const extractedFilenameFromText =
+      `${rawTitle} ${rawSummary}`.match(
+        /(?:^|[\s「“"'：:])([\p{L}\d_.()-]{1,160}\.(?:mp4|webm|mov|png|jpe?g|webp|wav|mp3|pdf|zip|json|txt))/iu,
+      )?.[1] ?? '';
+
+    const normalizedFileRaw = rawFile
+      ? rawFile.includes('/') ? rawFile.split('/').pop()! : rawFile
+      : extractedFilenameFromText;
+
+    const title = sanitizeSentinelText(rawTitle, 180) || 'Muse 授权确认';
+    const summary = sanitizeSentinelText(rawSummary, 220);
+    const file = sanitizeSentinelText(normalizedFileRaw, 180) || title;
+    const size = formatSentinelSize(rawSize);
+    const expires = sanitizeSentinelText(rawExpires, 60);
+    const messageRevision =
+      typeof rec.message_revision === 'number' || typeof rec.message_revision === 'string'
+        ? rec.message_revision
+        : undefined;
+
+    out.push({
+      id,
+      title,
+      summary,
+      file,
+      size,
+      expires,
+      ...(typeof rec.requested_at_ms === 'number' ? { requestedAtMs: rec.requested_at_ms } : {}),
+      ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      ...(messageRevision !== undefined ? { messageRevision } : {}),
+      decisionOptions: parseSentinelDecisionOptions(rec),
+    });
+  }
+  return out;
+}
 
 const NOISE_PROTOCOL_NAME = Buffer.from('Noise_XX_25519_AESGCM_SHA256', 'ascii');
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
@@ -1776,6 +2047,7 @@ export class HatchNoiseClient {
     body?: object,
     stream = false,
     isSubscribe = false,
+    service = SERVICE_DAEMON,
   ): Promise<number> {
     if (!this.ws || this.closed) {
       throw this.disconnectError ?? new MuseProtocolError('Noise 通道未连接');
@@ -1811,7 +2083,7 @@ export class HatchNoiseClient {
         kind: 'request',
         request: { verb: method, path: reqPath, headers, body: bodyBuf, endBody: !stream },
       });
-      const sr = encodeServiceRequest(SERVICE_DAEMON, sf);
+      const sr = encodeServiceRequest(service, sf);
       for (const frame of this.packServiceRequest(sr)) {
         await this.ws.sendBinary(frame);
       }
@@ -1844,8 +2116,9 @@ export class HatchNoiseClient {
     reqPath: string,
     body?: object,
     timeoutMs = 45_000,
+    service = SERVICE_DAEMON,
   ): Promise<{ status: number; body: Buffer; headers: Record<string, string> }> {
-    const streamId = await this.sendLogicalRequest(method, reqPath, body, false);
+    const streamId = await this.sendLogicalRequest(method, reqPath, body, false, false, service);
     const deadline = Date.now() + timeoutMs;
     try {
       while (true) {
@@ -2032,6 +2305,65 @@ export class HatchNoiseClient {
       if (chunk.length === 0) throw new MuseProtocolError('fs.read 返回空数据且未结束');
     }
     return new Uint8Array(Buffer.concat(chunks));
+  }
+
+  /**
+   * 通过 Sentinel 服务（SERVICE_SENTINEL = 1）查询当前待人工确认的审批列表。
+   * Sentinel 为独立可选服务，404/501/503 或超时绝不影响主聊天隧道。
+   */
+  async listPendingApprovals(timeoutMs = 8_000): Promise<SentinelApprovalItem[]> {
+    if (this.closed) return [];
+    try {
+      const res = await this.request('GET', '/approvals', undefined, timeoutMs, SERVICE_SENTINEL);
+      if (res.status !== 200) return [];
+      const parsed = safeParseJsonObject(res.body, 'egress.approvals');
+      return parseSentinelApprovalsResponse(parsed);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * 通过 Sentinel 服务（SERVICE_SENTINEL = 1）直接提交用户的「允许一次」或「拒绝」决定。
+   */
+  async decideApproval(
+    approvalId: string,
+    decision: 'allow_once' | 'deny',
+    opts?: {
+      expectedMessageRevision?: number | string;
+      decisionOptions?: SentinelApprovalDecisionOption[];
+    },
+    timeoutMs = 15_000,
+  ): Promise<{ ok: boolean; status: number }> {
+    const cleanId = approvalId.trim();
+    if (!cleanId || !/^[A-Za-z0-9._:-]{1,128}$/.test(cleanId)) {
+      throw new MuseProtocolError('无效的审批编号');
+    }
+    const availableKinds = (opts?.decisionOptions ?? []).map((o) => o.kind);
+    let resolvedDecision: string = decision;
+    if (availableKinds.length > 0 && !availableKinds.includes(decision)) {
+      if (decision === 'deny') {
+        resolvedDecision = availableKinds.find((k) => k === 'deny' || k === 'deny_once' || k === 'reject') ?? 'deny';
+      } else {
+        resolvedDecision = availableKinds.find((k) => k === 'allow_once' || k === 'allow') ?? 'allow_once';
+      }
+    }
+    const body: Record<string, unknown> = {
+      approval_id: cleanId,
+      decision: resolvedDecision,
+      notification_channel: 'ui',
+    };
+    if (opts?.expectedMessageRevision !== undefined && opts?.expectedMessageRevision !== null) {
+      body.expected_message_revision = opts.expectedMessageRevision;
+    }
+    const res = await this.request(
+      'POST',
+      `/approvals/${encodeURIComponent(cleanId)}/decide`,
+      body,
+      timeoutMs,
+      SERVICE_SENTINEL,
+    );
+    return { ok: res.status >= 200 && res.status < 300, status: res.status };
   }
 
   close(): void {

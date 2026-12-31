@@ -6,9 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   AGENT_RULE_BLOCK,
+  AGENTS_MD_NAME,
   RULE_MARKER_END,
   RULE_MARKER_START,
   inspectAgentEnvSync,
+  normalizeCustomRuleTargets,
+  removeCustomRuleTargetBlock,
   removeMarkedRuleBlock,
   syncAgentEnvironment,
   unsyncAgentEnvironment,
@@ -163,5 +166,66 @@ describe('agentEnvSync & anti-recursion guard', () => {
     expect(res.code).toBe(1);
     expect(String(res.parsed.error)).toContain('MUSE_WORKBENCH_WORKER=1');
     expect(String(res.parsed.error)).toContain('禁止嵌套提交新任务');
+  });
+
+  it('syncs universal project AGENTS.md and arbitrary custom global agent rule paths safely', async () => {
+    // Seed an existing project AGENTS.md with user's own rules + a custom agent file (e.g. OpenCode)
+    const projAgentsOrig = '# Project Repo Conventions\nKeep PRs small.\n';
+    writeFileSync(join(projLegacy, AGENTS_MD_NAME), projAgentsOrig);
+    mkdirSync(join(fakeHome, '.config', 'opencode'), { recursive: true });
+    const openCodeOrig = '# OpenCode Global Rules\nUse TypeScript.\n';
+    writeFileSync(join(fakeHome, '.config', 'opencode', 'AGENTS.md'), openCodeOrig);
+
+    // Validation blocks paths outside homeDir and duplicate built-in paths
+    expect(() =>
+      normalizeCustomRuleTargets([{ id: 'bad', label: 'Bad', path: '/etc/hosts' }], fakeHome),
+    ).toThrow('用户主目录');
+    expect(() =>
+      normalizeCustomRuleTargets([{ id: 'dup', label: 'Dup', path: '~/.codex/AGENTS.md' }], fakeHome),
+    ).toThrow('重复或已被内置目标占用');
+
+    const customTargets = [
+      { id: 'opencode', label: 'OpenCode', path: '~/.config/opencode/AGENTS.md' },
+      { id: 'cursor', label: 'Cursor', path: '~/.cursor/rules/muse-workbench.md' },
+    ];
+
+    const synced = await syncAgentEnvironment({
+      cliPath: cliScript,
+      projectRoots: [projLegacy, projCustom],
+      homeDir: fakeHome,
+      customTargets,
+    });
+    expect(synced.targets.map((t) => t.label)).toContain('OpenCode');
+    expect(synced.targets.map((t) => t.label)).toContain('Cursor');
+    expect(synced.targets.every((t) => t.state === 'synced')).toBe(true);
+    expect(synced.projectAgentsMd?.[projLegacy]).toBe('synced');
+    expect(synced.projectAgentsMd?.[projCustom]).toBe('synced');
+
+    // Existing project AGENTS.md and OpenCode rules preserved alongside synced block
+    const projAgentsAfter = readFileSync(join(projLegacy, AGENTS_MD_NAME), 'utf8');
+    expect(projAgentsAfter).toContain(projAgentsOrig.trim());
+    expect(projAgentsAfter).toContain(AGENT_RULE_BLOCK);
+    const openCodeAfter = readFileSync(join(fakeHome, '.config', 'opencode', 'AGENTS.md'), 'utf8');
+    expect(openCodeAfter).toContain(openCodeOrig.trim());
+    expect(openCodeAfter).toContain(AGENT_RULE_BLOCK);
+    expect(readFileSync(join(fakeHome, '.cursor', 'rules', 'muse-workbench.md'), 'utf8')).toContain(AGENT_RULE_BLOCK);
+
+    // Removing a single custom target strips only our block (restores OpenCode, deletes empty Cursor file)
+    await removeCustomRuleTargetBlock(join(fakeHome, '.config', 'opencode', 'AGENTS.md'));
+    await removeCustomRuleTargetBlock(join(fakeHome, '.cursor', 'rules', 'muse-workbench.md'));
+    expect(readFileSync(join(fakeHome, '.config', 'opencode', 'AGENTS.md'), 'utf8')).toBe(openCodeOrig);
+    expect(existsSync(join(fakeHome, '.cursor', 'rules', 'muse-workbench.md'))).toBe(false);
+
+    // Unsync cleans up project AGENTS.md too (restoring projLegacy, removing newly created projCustom AGENTS.md)
+    const unsynced = await unsyncAgentEnvironment({
+      cliPath: cliScript,
+      projectRoots: [projLegacy, projCustom],
+      homeDir: fakeHome,
+      customTargets: [],
+    });
+    expect(unsynced.projectAgentsMd?.[projLegacy]).toBe('missing');
+    expect(unsynced.projectAgentsMd?.[projCustom]).toBe('missing');
+    expect(readFileSync(join(projLegacy, AGENTS_MD_NAME), 'utf8')).toBe(projAgentsOrig);
+    expect(existsSync(join(projCustom, AGENTS_MD_NAME))).toBe(false);
   });
 });

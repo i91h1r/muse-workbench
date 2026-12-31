@@ -6,7 +6,8 @@ import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 
-const usage = 'info、task submit draft.json [--wait] 、task status|wait ID VERSION 、task respond ID VERSION answer.json [--wait] 或 worker resume codex|claude|gemini|antigravity，指定 --root 项目目录 [--group 分组] [--timeout 秒，0 或省略为不限时]';
+const usage = 'info、task submit draft.json [--wait] 、task status|wait ID VERSION [--after-approval] 、task respond ID VERSION answer.json [--wait] 或 worker resume codex|claude|gemini|antigravity，指定 --root 项目目录 [--group 分组] [--timeout 秒，0 或省略为不限时]';
+const PUBLIC_STORAGE_PROMPT_RE = /临时存储|48\s*小时.{0,12}(?:下载)?链接|公开(?:下载)?链接|temporary\s*storage|public\s*(?:download\s*)?link/i;
 const CLI_WORKERS = ['codex', 'claude', 'gemini', 'antigravity'];
 const fail = message => { throw new Error(message); };
 const stat = file => lstatSync(file, { throwIfNoEntry: false });
@@ -139,6 +140,7 @@ function validate(task, root, dirs, downloads) {
 async function main() {
   const { positionals, values } = parseArgs({ allowPositionals: true, options: {
     root: { type: 'string' }, group: { type: 'string' }, wait: { type: 'boolean' }, timeout: { type: 'string' },
+    'after-approval': { type: 'boolean' },
   } });
   const [kind, cmd, arg, v] = positionals;
   if (kind === 'info' && positionals.length === 1 && text(values.root)) {
@@ -200,6 +202,7 @@ async function main() {
   }
   let respond = cmd === 'respond';
   const wait = cmd === 'wait' || values.wait;
+  const afterApproval = Boolean(values['after-approval']);
   const timeout = values.timeout === undefined ? 0 : Number(values.timeout);
   if (kind !== 'task' || !['submit', 'status', 'wait', 'respond'].includes(cmd) || positionals.length !== (submit ? 3 : respond ? 5 : 4) ||
       !text(values.root) || !Number.isFinite(timeout) || timeout < 0 || timeout > 86400) fail(usage);
@@ -226,6 +229,12 @@ async function main() {
   if (!found && !submit) fail('找不到任务，请核对项目、分组、编号及版本');
   let task = found?.task ?? draft;
   if (submit && !isDeepStrictEqual(task, draft)) fail('任务编号与版本冲突，请增加版本号');
+  const warnings = [];
+  if (submit && task?.pool === 'accounts' && typeof task.prompt === 'string' && PUBLIC_STORAGE_PROMPT_RE.test(task.prompt)) {
+    const warn = '提示词包含「临时存储 / 48小时公开下载链接」要求，会触发 Muse 公开分享授权弹窗；纯协议后台制片会直接从沙箱拉取无压缩原片到 downloadsDir，建议移除该句以实现零点击全自动。';
+    warnings.push(warn);
+    process.stderr.write(`[muse-workbench] 提示：${warn}\n`);
+  }
   let taskPath = found?.path;
   if (!found) {
     if (stat(receiptPath)) fail('已有回执但任务文件缺失，请先核对原任务');
@@ -238,6 +247,7 @@ async function main() {
   const firstVersion = version;
   const deadline = timeout > 0 ? Date.now() + timeout * 1000 : Number.POSITIVE_INFINITY;
   let notifiedQuotaPause = false;
+  let notifiedApprovalWait = false;
   for (;;) {
     const file = readLocation();
     const r = file.size === undefined ? null : JSON.parse(small(file.path));
@@ -256,6 +266,7 @@ async function main() {
       museState: muse?.state, limitKind: muse?.limitKind,
       ...(muse?.approval ? { museApproval: muse.approval } : {}),
       ...(muse?.replies?.length ? { museReply: muse.replies.at(-1) } : {}),
+      ...(warnings.length ? { warnings } : {}),
       workflow: flow,
     };
     let state = flow?.phase ?? sub?.state ?? r?.status ?? 'submitted';
@@ -323,9 +334,23 @@ async function main() {
       notifiedQuotaPause = false;
       process.stderr.write(`[muse-workbench] ${info.account || info.worker || 'CLI'} 已恢复继续执行...\n`);
     }
+    const activeSent = !flow && sub?.state === 'sent' && !sub.reason;
+    const trackingApproval = activeSent && (
+      state === 'approval_closed' ||
+      (afterApproval && state === 'needs_approval')
+    );
+    if (state === 'needs_approval' && trackingApproval) {
+      if (!notifiedApprovalWait) {
+        notifiedApprovalWait = true;
+        process.stderr.write(`[muse-workbench] ${info.account || 'Muse'} 正在等待授权确认，当前进程将原地持续跟踪，授权完成后自动继续接收成品（无需定时轮询或重复 wait）...\n`);
+      }
+    } else if (notifiedApprovalWait && state !== 'needs_approval') {
+      notifiedApprovalWait = false;
+      process.stderr.write(`[muse-workbench] ${info.account || 'Muse'} 授权状态已更新，继续等待成品交付...\n`);
+    }
     const trackingQuota = (state === 'request_limit' && muse.limitKind === 'quota' && task.context === 'portable' &&
       sub?.state === 'sent' && !sub.reason) || state === 'paused_quota';
-    if (!trackingQuota && (['blocked','no_account','revise','changed_file','missing_file','held','uncertain','awaiting_decision',
+    if (!trackingQuota && !trackingApproval && (['blocked','no_account','revise','changed_file','missing_file','held','uncertain','awaiting_decision',
         'needs_approval','request_limit','failed','approval_closed'].includes(state) ||
         (!flow && sub?.reason && !['queued', 'submitting', 'paused_quota'].includes(sub.state)))) {
       process.exitCode = 2;

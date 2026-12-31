@@ -48,6 +48,7 @@ export interface PoolWorker {
   submit(preview: DialogueProbe, paths: string[]): Promise<Submission>;
   read(): Promise<Report>;
   collect(sample: DialogueProbe): Promise<Uint8Array | null>;
+  decideApproval?(decision: 'allow_once' | 'deny', approvalId?: string): Promise<{ decided: number; remaining: number }>;
   canReveal?(): boolean;
   reveal?(): void;
   close(): void;

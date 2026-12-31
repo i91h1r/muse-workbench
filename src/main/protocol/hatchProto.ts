@@ -6,6 +6,7 @@
 
 export const MAX_PLAINTEXT_FRAME = 65_489;
 export const SERVICE_DAEMON = 0;
+export const SERVICE_SENTINEL = 1;
 
 export interface NoiseTransportFrame {
   chunkId: bigint;

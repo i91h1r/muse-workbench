@@ -24,13 +24,27 @@ function validContent(r: DialogueContent) {
     r.media.every(m => m && ['video', 'image'].includes(m.kind) && plain(m.label) && m.label.length <= 160);
 }
 
+function validApproval(a: NonNullable<MuseDialogue['approval']>): boolean {
+  if (!strings([a.file, a.size, a.expires], 3)) return false;
+  if (a.approvalId !== undefined && (typeof a.approvalId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(a.approvalId))) {
+    return false;
+  }
+  if (a.title !== undefined && (!plain(a.title) || a.title.length > 240)) return false;
+  if (a.summary !== undefined && (!plain(a.summary) || a.summary.length > 240)) return false;
+  if (a.pendingCount !== undefined && (!Number.isInteger(a.pendingCount) || a.pendingCount < 1 || a.pendingCount > 50)) {
+    return false;
+  }
+  if (a.canDecide !== undefined && typeof a.canDecide !== 'boolean') return false;
+  return true;
+}
+
 export function validateDialogue(value: MuseDialogue) {
   if (!value || !['reply', 'answered', 'awaiting_decision', 'needs_approval', 'approval_closed', 'request_limit', 'failed'].includes(value.state) ||
       (value.limitKind !== undefined && !Object.hasOwn(limitLabels, value.limitKind)) ||
       !Array.isArray(value.replies) || !value.replies.every(r => validContent(r) &&
         ['manual', 'muse'].includes(r.source) && typeof r.at === 'string' &&
         (r.file === undefined || typeof r.file === 'string')) ||
-      (value.approval && !strings([value.approval.file, value.approval.size, value.approval.expires], 3))) {
+      (value.approval && !validApproval(value.approval))) {
     throw new Error('对话记录格式不正确，请检查回执');
   }
 }
@@ -55,9 +69,18 @@ export function nextDialogue(previous: MuseDialogue | undefined,
   const replies = previous?.replies ?? [];
   if (sample && 'limit' in sample) return { state: 'request_limit', limitKind: sample.kind, replies };
   if (sample && 'approval' in sample) {
-    const { file, size, expires } = sample.approval;
-    if (!strings([file, size, expires], 3)) throw new Error('授权提示无法识别');
-    return { state: 'needs_approval', approval: { file, size, expires }, replies };
+    const approval = {
+      file: sample.approval.file,
+      size: sample.approval.size,
+      expires: sample.approval.expires,
+      ...(sample.approval.approvalId ? { approvalId: sample.approval.approvalId } : {}),
+      ...(sample.approval.title ? { title: sample.approval.title } : {}),
+      ...(sample.approval.summary ? { summary: sample.approval.summary } : {}),
+      ...(sample.approval.pendingCount && sample.approval.pendingCount > 1 ? { pendingCount: sample.approval.pendingCount } : {}),
+      ...(sample.approval.canDecide ? { canDecide: true } : {}),
+    };
+    if (!validApproval(approval)) throw new Error('授权提示无法识别');
+    return { state: 'needs_approval', approval, replies };
   }
   if (sample && 'userTurn' in sample) {
     return replies.length ? { state: 'answered', replies } :

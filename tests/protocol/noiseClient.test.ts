@@ -16,6 +16,7 @@ import {
   needsOneTapRenewal,
   NoiseSymmetricState,
   NoiseXXInitiator,
+  parseSentinelApprovalsResponse,
   parseSetCookieHeaders,
   ProxyWebSocket,
   renewMuseSession,
@@ -31,6 +32,7 @@ import {
   encodeServiceResponse,
   FrameReassembler,
   MAX_PLAINTEXT_FRAME,
+  SERVICE_SENTINEL,
 } from '../../src/main/protocol/hatchProto';
 import { createNativeProtocolWorker } from '../../src/main/protocol/protocolWorker';
 import type { ProjectTask } from '../../src/shared/collaboration';
@@ -596,9 +598,11 @@ describe('Noise XX cryptography, One-Tap renewal, and proxied WebSocket transpor
     const uploadedFs = new Map<string, Buffer>();
     let uploadedFinalPath = '';
     let dropNextStream = false;
+    let sentinelPending: Array<Record<string, unknown>> = [];
+    const sentinelDecideCalls: Array<{ service: number; path: string; body: Record<string, unknown> }> = [];
 
-    // Decode ServiceRequest.payload (field 2 bytes) helper for mock server
-    function decodeServiceRequestPayload(raw: Buffer): Buffer {
+    // Decode ServiceRequest (field 1 service enum + field 2 payload bytes) helper for mock server
+    function decodeServiceRequest(raw: Buffer): { service: number; payload: Buffer } {
       let pos = 0;
       const readVarint = () => {
         let r = 0;
@@ -611,18 +615,25 @@ describe('Noise XX cryptography, One-Tap renewal, and proxied WebSocket transpor
         }
         throw new Error('eof');
       };
+      let service = 0;
+      let payload: Buffer = Buffer.alloc(0);
       while (pos < raw.length) {
         const tag = readVarint();
         const fn = tag >>> 3;
         const wt = tag & 7;
-        if (fn === 2 && wt === 2) {
+        if (fn === 1 && wt === 0) {
+          service = readVarint();
+        } else if (fn === 2 && wt === 2) {
           const len = readVarint();
-          return Buffer.from(raw.subarray(pos, pos + len));
+          payload = Buffer.from(raw.subarray(pos, pos + len));
+          pos += len;
+        } else if (wt === 0) {
+          readVarint();
+        } else if (wt === 2) {
+          pos += readVarint();
         }
-        if (wt === 0) readVarint();
-        else if (wt === 2) pos += readVarint();
       }
-      return Buffer.alloc(0);
+      return { service, payload };
     }
 
     const mockServer = https.createServer({ key, cert }, (req, res) => {
@@ -763,9 +774,11 @@ describe('Noise XX cryptography, One-Tap renewal, and proxied WebSocket transpor
           const ntf = decodeNoiseTransportFrame(pt);
           const assembled = reassembler.push(ntf);
           if (!assembled) continue;
-          const sf = decodeServiceFrame(decodeServiceRequestPayload(assembled));
+          const decodedReq = decodeServiceRequest(assembled);
+          const sf = decodeServiceFrame(decodedReq.payload);
           if (sf.kind !== 'request') continue;
 
+          const reqService = decodedReq.service;
           const reqPath = sf.request.path;
           const reqBody = sf.request.body.length
             ? (JSON.parse(sf.request.body.toString('utf8')) as Record<string, unknown>)
@@ -863,6 +876,15 @@ describe('Noise XX cryptography, One-Tap renewal, and proxied WebSocket transpor
             replyJson(200, {
               result: { data_base64: slice.toString('base64'), len: slice.length, eof },
             });
+          } else if (reqService === SERVICE_SENTINEL && reqPath === '/approvals') {
+            replyJson(200, {
+              pending_approvals: sentinelPending,
+            });
+          } else if (reqService === SERVICE_SENTINEL && reqPath.startsWith('/approvals/') && reqPath.endsWith('/decide')) {
+            sentinelDecideCalls.push({ service: reqService, path: reqPath, body: reqBody });
+            const decidedId = String(reqBody.approval_id || '');
+            sentinelPending = sentinelPending.filter((item) => item.approval_id !== decidedId);
+            replyJson(200, { ok: true, approval: { approval_id: decidedId, status: 'approved' } });
           } else {
             replyJson(200, { ok: true });
           }
@@ -951,6 +973,81 @@ describe('Noise XX cryptography, One-Tap renewal, and proxied WebSocket transpor
       expect(downloaded).not.toBeNull();
       expect(Buffer.from(downloaded!)).toEqual(mp4Output);
       worker.close();
+
+      // Verify Sentinel approval listing & decision over real encrypted Noise wire (SERVICE_SENTINEL = 1)
+      sentinelPending = [
+        {
+          approval_id: 'apr_wire_001',
+          status: 'pending',
+          requested_at_ms: Date.now(),
+          request_expires_at_ms: Date.now() + 600_000,
+          message_revision: 7,
+          display: {
+            title: 'Muse 临时存储公开链接',
+            purpose_summary: '上传 EP03_VO_Act2_v1.mp4 并创建 48 小时公开下载链接 https://secret.example/x?token=abc',
+            request_preview_document: {
+              blocks: [
+                {
+                  rows: [
+                    { label: '文件', value: 'EP03_VO_Act2_v1.mp4' },
+                    { label: '大小', value: '45.6 MB' },
+                    { label: '有效期', value: '48小时' },
+                  ],
+                },
+              ],
+            },
+          },
+          decision_options: [
+            { kind: 'allow_once', label_text: '允许一次' },
+            { kind: 'deny', label_text: '拒绝' },
+          ],
+        },
+        {
+          approval_id: 'apr_old_done',
+          status: 'approved',
+        },
+      ];
+      const sentinelClient = new HatchNoiseClient({
+        cookies: { hatch_sess: 'real-wire-sess' },
+        localProxyPort: proxyPort,
+        requireProxy: true,
+        userAgent: 'MuseWireTest/1.0',
+        acceptLanguage: 'zh-CN',
+        tlsOptions: { ca: cert },
+        httpBaseUrl: 'https://muse.invalid',
+        wsBaseUrl: 'wss://muse.invalid',
+      });
+      await sentinelClient.connect();
+      const pending = await sentinelClient.listPendingApprovals();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({
+        id: 'apr_wire_001',
+        file: 'EP03_VO_Act2_v1.mp4',
+        size: '45.6 MB',
+        expires: '48小时',
+        messageRevision: 7,
+      });
+      expect(pending[0]?.summary).not.toContain('https://');
+      const decided = await sentinelClient.decideApproval('apr_wire_001', 'allow_once', {
+        expectedMessageRevision: pending[0]?.messageRevision,
+        decisionOptions: pending[0]?.decisionOptions,
+      });
+      expect(decided).toEqual({ ok: true, status: 200 });
+      expect(sentinelDecideCalls).toEqual([
+        {
+          service: SERVICE_SENTINEL,
+          path: '/approvals/apr_wire_001/decide',
+          body: {
+            approval_id: 'apr_wire_001',
+            decision: 'allow_once',
+            notification_channel: 'ui',
+            expected_message_revision: 7,
+          },
+        },
+      ]);
+      expect(await sentinelClient.listPendingApprovals()).toEqual([]);
+      sentinelClient.close();
+      expect(parseSentinelApprovalsResponse({ pending_approvals: [{ approval_id: 'expired', status: 'pending', request_expires_at_ms: 1 }] })).toEqual([]);
 
       // Verify mid-request WebSocket drop rejects with disconnect error (NEVER returns { status: 0 })
       const dropClient = new HatchNoiseClient({

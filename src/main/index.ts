@@ -732,7 +732,10 @@ if (!gotSingleLock) {
             : ' 回复了建议（未直接生成）';
       const notif = new Notification({
         title: evt.accountName + titleSuffix,
-        body: `${evt.taskTitle} · ${evt.summary} · 点击立即打开账号页面`,
+        body:
+          evt.kind === 'needs_approval'
+            ? `${evt.taskTitle} · ${evt.summary} · 可在工作台卡片直接审批或切入原页`
+            : `${evt.taskTitle} · ${evt.summary} · 点击立即打开账号页面`,
         silent: false,
       });
       activeNotifications.add(notif);

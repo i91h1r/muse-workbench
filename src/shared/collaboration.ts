@@ -113,6 +113,11 @@ export interface PublicUpload {
   file: string;
   size: string;
   expires: string;
+  approvalId?: string;
+  title?: string;
+  summary?: string;
+  pendingCount?: number;
+  canDecide?: boolean;
 }
 
 export interface DialogueContent {
@@ -216,18 +221,27 @@ export interface ProjectView {
   agents?: AgentSettings;
 }
 
-export type AgentRuleTargetKind = 'antigravity' | 'codex' | 'claude' | 'gemini';
+export type BuiltinAgentRuleTargetKind = 'antigravity' | 'codex' | 'claude' | 'gemini';
+export type AgentRuleTargetKind = BuiltinAgentRuleTargetKind | string;
+export interface CustomAgentRuleTarget {
+  id: string;
+  label: string;
+  path: string;
+}
 export interface AgentRuleTargetStatus {
   id: AgentRuleTargetKind;
   label: string;
   path: string;
   state: 'synced' | 'outdated' | 'missing';
+  custom?: boolean;
 }
 export interface AgentEnvSyncStatus {
   cliWrapperPath: string;
   cliWrapperState: 'synced' | 'outdated' | 'missing' | 'conflict';
   targets: AgentRuleTargetStatus[];
+  customTargets?: CustomAgentRuleTarget[];
   projectGuides: Record<string, 'latest' | 'upgradeable' | 'missing' | 'custom'>;
+  projectAgentsMd?: Record<string, 'synced' | 'outdated' | 'missing'>;
 }
 
 export interface DeskState {
@@ -252,6 +266,8 @@ export type DeskAction =
   | { type: 'cli_pause'; worker: CliWorkerKind; reason?: string }
   | { type: 'sync_env'; root?: string }
   | { type: 'unsync_env' }
+  | { type: 'save_custom_rule_targets'; targets: CustomAgentRuleTarget[]; root?: string }
+  | { type: 'decide_approval'; root: string; key: string; decision: 'allow_once' | 'deny'; approvalId?: string }
   | { type: 'agents'; root: string; agents: AgentSettings }
   | { type: 'review'; root: string; key: string; verdict: 'accept' | 'revise'; reason: string; file?: string }
   | { type: 'route'; root: string; target: DialogueTarget; preview: DialogueProbe; portable?: boolean }
@@ -309,9 +325,13 @@ export const DISPATCH_GUIDE = `以下为 0.8 多助手自动提交与验收约�
 用 task submit 加 --wait，自动跟随后续版本。新版只有 state 为 archived 且 file 存在才通过验收。delivered 仅代表交回。退出码 2 需核对，3 只续等原任务，1 是命令错误。遇到授权、待决策、结果不明、无可用账号或交付异常时告知用户。
 退出码 4 表示由当前助手接手。读取返回的 taskPath、receiptPath、workflow 和同片段历史，核对已批准分镜及历次修改。答复 JSON 写原 ticket、action、具体 reason。换号用 rebuild。审核时实际检查 file，回填本版 sha256，合格用 accept，返修用 revise。rebuild 和获准自动返修的 revise 还须给 standalone:true、独立新 prompt 和 references（从本次素材中选择，返修可加本版成品）。无法判断用 block。用 task respond 编号 当前版本 answer.json 加 --wait 回复。不要自行创建接替任务。`;
 
-export const POOL_GUIDE = `0.8 后台制作。用户已开启后台制作时，独立片段优先用本机账号池 "pool":"accounts"。仅在明确获准把提示词与素材交给独立服务时用 "pool":"api"。两者均省略 account 和 fallbackAccounts，替代上文指定账号的要求。保留 "agent":"你的助手名（如 Antigravity / Codex / Claude）","context":"portable","dispatch":"send"，完整提示词、references、唯一 output 和已批准的 maxRevisions。只在已获本次生成许可时提交。需上一段归档时加 after。工作台自动分配，无需打开标签页。不要写入服务地址、密钥或登录信息。
+export const v9PoolGuide = `0.8 后台制作。用户已开启后台制作时，独立片段优先用本机账号池 "pool":"accounts"。仅在明确获准把提示词与素材交给独立服务时用 "pool":"api"。两者均省略 account 和 fallbackAccounts，替代上文指定账号的要求。保留 "agent":"你的助手名（如 Antigravity / Codex / Claude）","context":"portable","dispatch":"send"，完整提示词、references、唯一 output 和已批准的 maxRevisions。只在已获本次生成许可时提交。需上一段归档时加 after。工作台自动分配，无需打开标签页。不要写入服务地址、密钥或登录信息。
 重要：后台自动制作会直接从 Muse 沙箱拉取原片到 downloadsDir，切勿在提示词里要求 Muse 上传到临时存储或生成 48 小时公开下载链接，否则会触发 Muse 公开分享授权弹窗阻塞自动化。
 submission.account 表示实际接单的账号或服务，waiting 表示等待资源。后台任务提交状态不明时不重复投递。服务任务若有 remoteId，重启后仅按原编号查询。使用 task submit 加 --wait，按上述退出码继续验收、重建或报告。遇到需要公开分享授权（needs_approval）、给出选项（awaiting_decision）或仅回复建议未生成成品时，直接读取返回的 museApproval / museReply 告知用户或调整提示词。`;
+
+export const POOL_GUIDE = `0.8 后台制作。用户已开启后台制作时，独立片段优先用本机账号池 "pool":"accounts"。仅在明确获准把提示词与素材交给独立服务时用 "pool":"api"。两者均省略 account 和 fallbackAccounts，替代上文指定账号的要求。保留 "agent":"你的助手名（如 Antigravity / Codex / Claude）","context":"portable","dispatch":"send"，完整提示词、references、唯一 output 和已批准的 maxRevisions。只在已获本次生成许可时提交。需上一段归档时加 after。工作台自动分配，无需打开标签页。不要写入服务地址、密钥或登录信息。
+重要：后台自动制作会直接从 Muse 沙箱拉取无压缩原片到 downloadsDir，切勿在提示词里要求 Muse 上传到临时存储或生成 48 小时公开下载链接，否则会触发 Muse 公开分享授权弹窗阻塞自动化。
+submission.account 表示实际接单的账号或服务，waiting 表示等待资源。后台任务提交状态不明时不重复投递。服务任务若有 remoteId，重启后仅按原编号查询。使用 task submit 加 --wait，按上述退出码继续验收、重建或报告。遇到需要授权（needs_approval）时，立即把 museApproval 告知用户（用户可直接在工作台任务卡片上点「允许一次 / 拒绝」，或去 Muse 原页处理），并在同一轮把 muse-workbench task wait 编号 版本 --root 项目路径 --after-approval 挂到后台等待成品（严禁设固定定时器轮询）；授权完成并出片后会立即退出并唤醒继续验收。遇到给出选项（awaiting_decision）或仅回复建议未生成成品时，直接读取返回的 museReply 告知用户或调整提示词。`;
 
 export const GENERATION_GUIDE = `后台任务可用 aspect_ratio 指定 9:16、16:9 或 1:1，视频可另填 duration（整数秒）、resolution（如 1080p）。分段视频按本段获准时长填写，不依赖服务的默认时长。填写任意一项后，工作台按附件顺序分别编号为 [图1]、[视频1]、[音频1] 等，提示词引用须与本次 references 对应。重建和返修保留原规格，按本版素材顺序重新核对编号。本机账号使用带规格的完整提示词，独立服务收到原文与单独参数。请求 PNG 时，支持把返回的 WebP 或 JPEG 在本机转为 PNG。`;
 

@@ -57,6 +57,8 @@ class FakeProtocolClient implements ProtocolClientLike {
   streamStatus = 200;
   streamBody = '{"status":"ok"}';
   closed = false;
+  listPendingApprovals?: ProtocolClientLike['listPendingApprovals'];
+  decideApproval?: ProtocolClientLike['decideApproval'];
 
   async connect(): Promise<void> {
     if (this.connectError) throw this.connectError;
@@ -1592,6 +1594,228 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
       expect((waitRes.result.museReply as { text: string }).text).toContain('建议分成两段录');
       expect(attentions).toHaveLength(1);
       expect(attentions[0]).toMatchObject({ kind: 'reply_no_media', accountName: 'Muse-01' });
+    } finally {
+      desk.dispose();
+      db.close();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports direct Sentinel card approval, resets settle grace after slow approval, and wakes muse.mjs --after-approval immediately upon delivery', async () => {
+    const cli = fileURLToPath(new URL('../../scripts/muse.mjs', import.meta.url));
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'muse-approval-e2e-'));
+    const db = openAppDatabase(':memory:');
+    const mp4Bytes = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex');
+
+    // 1) Unit check: slow user approval (> 60s after message_done) must reset grace instead of emitting premature noMediaReply
+    vi.useFakeTimers();
+    try {
+      const slowFake = new FakeProtocolClient();
+      const decidedCalls: Array<{ id: string; decision: string }> = [];
+      let sentinelRows = [
+        {
+          id: 'apr_slow_1',
+          title: '创建公开链接',
+          summary: '上传 EP03_VO_Act2_v1.mp4',
+          file: 'EP03_VO_Act2_v1.mp4',
+          size: '42.1 MB',
+          expires: '48小时',
+          requestedAtMs: Date.now(),
+          messageRevision: 3,
+          decisionOptions: [{ kind: 'allow_once' }, { kind: 'deny' }],
+        },
+      ];
+      slowFake.listPendingApprovals = async () => [...sentinelRows];
+      slowFake.decideApproval = async (id, decision) => {
+        decidedCalls.push({ id, decision });
+        sentinelRows = sentinelRows.filter((r) => r.id !== id);
+        return { ok: true, status: 200 };
+      };
+      const slowWorker = createNativeProtocolWorker({
+        task: makeTask({ output: 'EP03_VO_Act2_v1.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        clientFactory: () => slowFake,
+      });
+      await slowWorker.inspect();
+      // Submit baseline check sees NO pre-existing approvals (simulate approval appearing right after submit)
+      const savedRows = sentinelRows;
+      sentinelRows = [];
+      await slowWorker.submit(null, []);
+      const nid = String(slowFake.streamPayloads[0]?.node_id ?? '');
+      sentinelRows = savedRows;
+
+      slowFake.events.push(
+        { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: nid }, text: '已生成音频，等待授权上传' } },
+        { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, message_id: 'm-slow', status: 'completed' } },
+        { seq: 3, event: 'approvals.snapshot', payload: { pending_approvals: [{ approval_id: 'apr_slow_1', status: 'pending', requested_at_ms: Date.now(), display: { title: '创建公开链接' }, file: 'EP03_VO_Act2_v1.mp4', size: '42.1 MB', expires: '48小时' }] } },
+      );
+      const rep1 = await slowWorker.read();
+      expect(rep1.sample).toMatchObject({
+        approval: {
+          approvalId: 'apr_slow_1',
+          file: 'EP03_VO_Act2_v1.mp4',
+          canDecide: true,
+        },
+      });
+
+      // User takes 90 seconds before clicking Allow directly on the workbench card
+      vi.advanceTimersByTime(90_000);
+      const decRes = await slowWorker.decideApproval?.('allow_once', 'apr_slow_1');
+      expect(decRes).toEqual({ decided: 1, remaining: 0 });
+      expect(decidedCalls).toEqual([{ id: 'apr_slow_1', decision: 'allow_once' }]);
+
+      // Right after Allow, video hasn't landed yet: must wait cleanly (userTurn), NOT prematurely declare noMediaReply!
+      const repAfterAllow = await slowWorker.read();
+      expect(repAfterAllow.noMediaReply).toBeUndefined();
+      expect(repAfterAllow.sample).toEqual({ userTurn: true });
+
+      // Video presentation arrives 5s later
+      vi.advanceTimersByTime(5_000);
+      slowFake.events.push({
+        seq: 4,
+        event: 'delta.presentation',
+        payload: {
+          chat_context: { device_id: nid },
+          data: { videos: [{ path: 'sandbox://workspace/out/EP03_VO_Act2_v1.mp4', mime: 'video/mp4' }] },
+        },
+      });
+      const repDone = await slowWorker.read();
+      expect(repDone.progress).toBe(100);
+      slowWorker.close();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2) Full ProjectDesk + muse.mjs --after-approval end-to-end verification
+    let approved = false;
+    let mediaReady = false;
+    const desk = new ProjectDesk(db, undefined, {
+      name: (id) => (id === 'acc-4' ? 'Muse-04' : undefined),
+      open: async () => ({
+        inspect: async () => ({ state: 'ready', preview: null }),
+        submit: async () => ({ state: 'sent' }),
+        read: async () => {
+          if (!approved) {
+            return {
+              progress: 85,
+              sample: {
+                approval: {
+                  file: 'EP03_VO_Act2_v1.mp4',
+                  size: '42.1 MB',
+                  expires: '48小时',
+                  approvalId: 'apr_e2e_1',
+                  title: '创建公开链接',
+                  canDecide: true,
+                },
+              },
+            };
+          }
+          if (!mediaReady) {
+            return { progress: 90, sample: { userTurn: true } };
+          }
+          return {
+            progress: 100,
+            settled: true,
+            sample: {
+              text: '成片已完成',
+              options: [],
+              expires: [],
+              streaming: false,
+              media: [{ kind: 'video', label: '视频' }],
+            },
+          };
+        },
+        decideApproval: async (decision) => {
+          expect(decision).toBe('allow_once');
+          approved = true;
+          return { decided: 1, remaining: 0 };
+        },
+        collect: async () => new Uint8Array(mp4Bytes),
+        close: () => {},
+      }),
+    });
+
+    try {
+      await desk.connect(tmpRoot, {
+        name: '直批续等测试',
+        groupsDir: '',
+        tasksDir: 'tasks',
+        resultsDir: 'results',
+        downloadsDir: 'downloads',
+      });
+      await desk.setPool(tmpRoot, { members: ['acc-4'], parallel: 1 });
+      const draftPath = path.join(tmpRoot, 'draft_vo.json');
+      await fs.writeFile(
+        draftPath,
+        JSON.stringify({
+          id: 'VO_Act2',
+          version: 1,
+          agent: 'Antigravity',
+          title: '旁白 Act2',
+          prompt: '录制干声，再把原片上传到 Muse 临时存储，给我48小时下载链接。',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'EP03_VO_Act2_v1.mp4',
+          references: [],
+        }),
+      );
+
+      // Step A: submit --wait notifies approval immediately (exit 2) and emits non-blocking 48h warning
+      const submitPromise = new Promise<{ code: number; result: Record<string, unknown>; stderr: string }>((resolve, reject) => {
+        execFile(process.execPath, [cli, 'task', 'submit', draftPath, '--root', tmpRoot, '--wait', '--timeout', '10'], (err, stdout, stderr) => {
+          if (!stdout) return reject(new Error(stderr || String(err)));
+          resolve({ code: Number(err?.code ?? 0), result: JSON.parse(stdout), stderr });
+        });
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      let taskKey = '';
+      for (let i = 0; i < 6; i++) {
+        const state = await desk.scan(async () => null, async () => 'sent');
+        taskKey = state.projects[0]?.tasks[0]?.key ?? taskKey;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const submitRes = await submitPromise;
+      expect(submitRes.code).toBe(2);
+      expect(submitRes.result.state).toBe('needs_approval');
+      expect((submitRes.result.museApproval as { canDecide?: boolean }).canDecide).toBe(true);
+      expect((submitRes.result.warnings as string[] | undefined)?.[0]).toContain('48小时');
+
+      // Step B: Agent launches background `task wait --after-approval` (must NOT exit prematurely on needs_approval OR approval_closed!)
+      const followPromise = new Promise<{ code: number; result: Record<string, unknown> }>((resolve, reject) => {
+        execFile(
+          process.execPath,
+          [cli, 'task', 'wait', 'VO_Act2', '1', '--root', tmpRoot, '--after-approval', '--timeout', '10'],
+          (err, stdout, stderr) => {
+            if (!stdout) return reject(new Error(stderr || String(err)));
+            resolve({ code: Number(err?.code ?? 0), result: JSON.parse(stdout) });
+          },
+        );
+      });
+
+      // Let --after-approval spin across needs_approval for 500ms, then user clicks Allow on workbench card
+      await new Promise((r) => setTimeout(r, 500));
+      const dec = await desk.decideApproval(tmpRoot, taskKey, 'allow_once', 'apr_e2e_1');
+      expect(dec).toEqual({ decided: 1, remaining: 0 });
+      await desk.scan(async () => null, async () => 'sent');
+      // Let --after-approval spin across approval_closed for 500ms before media arrives
+      await new Promise((r) => setTimeout(r, 500));
+      mediaReady = true;
+      for (let i = 0; i < 8; i++) {
+        await desk.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      const followRes = await followPromise;
+      expect(followRes.code).toBe(4);
+      expect(followRes.result.state).toBe('review');
+      expect(followRes.result.needsAnswer).toBe(true);
+      expect(String(followRes.result.file)).toContain('EP03_VO_Act2_v1.mp4');
     } finally {
       desk.dispose();
       db.close();

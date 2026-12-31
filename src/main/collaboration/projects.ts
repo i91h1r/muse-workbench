@@ -216,6 +216,27 @@ export class ProjectDesk {
     lease.worker.reveal();
   }
 
+  async decideApproval(root: string, key: string, decision: 'allow_once' | 'deny', approvalId?: string) {
+    const project = this.projects.find(p => p.root === root);
+    if (!project || project.paused) throw new Error('项目已暂停或解除关联');
+    const lease = this.activeJobs.get(root)?.get(key)?.lease;
+    if (!lease?.worker?.decideApproval || lease.cancelled || lease.result?.state !== 'sent') {
+      throw new Error('当前任务不在活跃协议连接中，请前往 Muse 原页处理授权');
+    }
+    const result = await lease.worker.decideApproval(decision, approvalId);
+    const view: ProjectView = { ...project, tasks: [], errors: [] };
+    await this.scanProject(view).catch(() => undefined);
+    const task = view.tasks.find(t => t.key === key);
+    if (task && task.status !== 'delivered' && !task.workflow && task.muse?.state === 'needs_approval') {
+      if (result.remaining === 0) {
+        await this.writeReceipt(view, task, {
+          muse: { state: 'approval_closed', replies: task.muse.replies ?? [] },
+        });
+      }
+    }
+    return result;
+  }
+
   private buildCapabilitiesSnapshot(
     project: Project,
     cliBinaries?: Record<CliWorkerKind, CliWorkerBinaryStatus>,

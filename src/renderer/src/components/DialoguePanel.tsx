@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowUpRight, Film, Image as ImageIcon, MessageCircle, ShieldAlert } from 'lucide-react';
+import { ArrowUpRight, Check, Film, Image as ImageIcon, MessageCircle, ShieldAlert, X } from 'lucide-react';
 import { limitLabels, type ProjectTask } from '../../../shared/collaboration';
 
 export function dialogueBadge(task: ProjectTask) {
@@ -10,16 +10,39 @@ export function dialogueBadge(task: ProjectTask) {
   if (task.muse?.state === 'awaiting_decision') return '待决策';
 }
 
-export function DialoguePanel({ task, open, stop }: {
-  task: ProjectTask; open?: () => void; stop: () => void;
+export function DialoguePanel({ task, open, stop, onDecideApproval }: {
+  task: ProjectTask;
+  open?: () => void;
+  stop: () => void;
+  onDecideApproval?: (decision: 'allow_once' | 'deny', approvalId?: string) => Promise<void>;
 }) {
   const { muse, sync } = task;
   const replies = muse?.replies ?? [];
   const [history, setHistory] = useState('');
+  const [deciding, setDeciding] = useState<'allow_once' | 'deny' | null>(null);
   const latest = history === '';
   const item = latest ? replies.at(-1) : replies[Number(history)];
   const approval = muse?.approval;
   const linked = sync && !sync.stopped;
+  const canDirectDecide = Boolean(
+    linked &&
+    muse?.state === 'needs_approval' &&
+    approval?.canDecide &&
+    onDecideApproval,
+  );
+  const pendingCount = approval?.pendingCount ?? 1;
+
+  const submitDecision = async (decision: 'allow_once' | 'deny') => {
+    if (!onDecideApproval || deciding) return;
+    setDeciding(decision);
+    try {
+      // 多条并发授权（如原片 + 网页优化版）时传 undefined 一次性处理全部待决项
+      await onDecideApproval(decision, pendingCount > 1 ? undefined : approval?.approvalId);
+    } finally {
+      setDeciding(null);
+    }
+  };
+
   return (
     <section className="dialogue-panel space-y-2.5" aria-label="Muse 对话">
       <div className="flex items-center gap-2 font-semibold text-[11.5px] text-[#6255BF]">
@@ -34,20 +57,69 @@ export function DialoguePanel({ task, open, stop }: {
         </select>}
         {(linked || task.pool === 'accounts') && open && (
           <button className="project-link" onClick={open}>
-            {muse?.state === 'needs_approval' ? '去 Muse 授权' : '回到 Muse'}
+            {muse?.state === 'needs_approval' ? '去 Muse 原页' : '回到 Muse'}
             <ArrowUpRight size={12} />
           </button>
         )}
         {sync && !task.pool && <button className="text-[#6C7290] hover:text-[#B8204B]" onClick={stop}>{linked ? '停止同步' : '关闭提示'}</button>}
       </div>
       {approval && (
-        <div className="dialogue-approval space-y-1" role="status">
-          <strong className="flex items-center gap-1.5"><ShieldAlert size={15} />{linked ? '待你授权' : '曾请求授权'} · 创建公开链接</strong>
-          <div className="select-text break-all">{[approval.file, approval.size, approval.expires].filter(Boolean).join(' · ')}</div>
-          <p>任何拿到链接的人都能访问。请回 Muse 原页核对并决定是否允许。</p>
+        <div className="dialogue-approval space-y-2" role="status">
+          <div className="space-y-1">
+            <strong className="flex items-center gap-1.5">
+              <ShieldAlert size={15} />
+              {linked ? '待你授权' : '曾请求授权'} · {approval.title || '创建公开链接'}
+              {pendingCount > 1 && (
+                <span className="ml-1 rounded-full bg-[#885011]/12 px-1.5 py-0.5 text-[10.5px] font-bold">
+                  共 {pendingCount} 项
+                </span>
+              )}
+            </strong>
+            <div className="select-text break-all font-semibold">
+              {[approval.file, approval.size, approval.expires].filter(Boolean).join(' · ')}
+            </div>
+            {approval.summary && (
+              <p className="text-[12px] opacity-90 select-text break-words">{approval.summary}</p>
+            )}
+            <p className="text-[11.5px] opacity-85">
+              {canDirectDecide
+                ? '可直接在此通过纯协议提交审批，无需打开网页；若涉及公开链接请先确认内容无误。'
+                : '任何拿到链接的人都能访问。请回 Muse 原页核对并决定是否允许。'}
+            </p>
+          </div>
+          {canDirectDecide && (
+            <div className="flex items-center gap-2 pt-0.5 flex-wrap">
+              <button
+                type="button"
+                disabled={deciding !== null}
+                onClick={() => void submitDecision('allow_once')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#117561] text-white px-3.5 h-7.5 text-[11.5px] font-bold shadow-sm hover:bg-[#0D5E4E] transition disabled:opacity-55 cursor-pointer"
+              >
+                <Check size={13} />
+                {deciding === 'allow_once'
+                  ? '正在批准…'
+                  : pendingCount > 1
+                    ? `允许全部 (${pendingCount})`
+                    : '允许一次'}
+              </button>
+              <button
+                type="button"
+                disabled={deciding !== null}
+                onClick={() => void submitDecision('deny')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-white/90 text-[#9E1C44] border border-[#9E1C44]/25 px-3.5 h-7.5 text-[11.5px] font-bold hover:bg-[#FFF0F4] transition disabled:opacity-55 cursor-pointer"
+              >
+                <X size={13} />
+                {deciding === 'deny'
+                  ? '正在拒绝…'
+                  : pendingCount > 1
+                    ? '全部拒绝'
+                    : '拒绝'}
+              </button>
+            </div>
+          )}
         </div>
       )}
-      {muse?.state === 'approval_closed' && <p>授权提示已消失，结果请在 Muse 确认。</p>}
+      {muse?.state === 'approval_closed' && <p className="text-[12px] text-[#595F7D]">授权已处理，正在等待 Muse 继续输出成品…</p>}
       {muse?.state === 'request_limit' && !task.workflow && <div className="dialogue-approval" role="status">
         <strong>{limitLabels[muse.limitKind ?? 'unknown']}</strong>
         <p>{muse.limitKind === 'request' ? '请先保存已生成的版本，再核对本次还有哪些片段没启动。' :
