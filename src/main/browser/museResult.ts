@@ -1,12 +1,12 @@
 import type { WebContents } from 'electron';
-import type { DialogueProbe } from '../../shared/collaboration';
+import type { DeliverableMediaKind, DialogueProbe } from '../../shared/collaboration';
 import { buildComposerScript } from './museComposer';
 import { buildMuseDialogueScript } from './museDialogue';
 import { buildMuseTaskProbeScript } from './museTaskMonitor';
 
 // 只取正在展示的本轮成品。资源地址不离开页面，下载前后都核对发言、回复和页面状态。
 export async function collectMuseResult(wc: WebContents, url: string, prompt: string,
-  sample: DialogueProbe, kind: 'image' | 'video'): Promise<Uint8Array | null> {
+  sample: DialogueProbe, kind: DeliverableMediaKind): Promise<Uint8Array | null> {
   const current = () => !wc.isDestroyed() && !wc.isLoadingMainFrame() && wc.getURL() === url;
   if (!url.startsWith('https://muse.ai/') || !current()) return null;
   const code = `(async () => {

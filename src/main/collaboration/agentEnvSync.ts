@@ -20,6 +20,7 @@ import {
   v8Guide,
   v8MultiGuide,
   v9Guide,
+  v10Guide,
 } from './guide';
 import { inspectPath, saveFile } from './files';
 
@@ -38,6 +39,7 @@ const LEGACY_OFFICIAL_GUIDES = new Set([
   v8Guide,
   v8MultiGuide,
   v9Guide,
+  v10Guide,
 ]);
 
 export const AGENT_RULE_BLOCK = `${RULE_MARKER_START}
@@ -46,7 +48,7 @@ export const AGENT_RULE_BLOCK = `${RULE_MARKER_START}
 > 适用范围：仅当你处于**主控对话**（非工作台派发的后台执行 Worker，且环境变量 \`MUSE_WORKBENCH_WORKER\` 不为 \`1\`）时生效。如果你当前是被工作台派单的后台执行 Worker（提示词开头带 \`[项目协作任务\` / \`[返修任务\` / \`[同会话新任务\` 或 \`MUSE_WORKBENCH_WORKER=1\`），请直接完成任务要求并交付，**严禁**再调用 \`muse-workbench\` 嵌套派单。
 
 1. **动手前先探测实时能力**：准备执行 Muse 生图、生视频、配音，或打算把子任务派给 Codex / Claude Code / Gemini CLI / Antigravity CLI 前，必须先检查当前目录及向上各级父目录是否存在 \`muse_config.json\`。只要存在，先运行 \`muse-workbench info --root <项目目录>\` 读取工作台**实时开启**的账号池与本地 CLI 开关（不依赖旧对话截图或历史快照）。
-2. **禁止退回手工操作与触发多余授权**：只要检测到 \`muse_config.json\`，必须按同目录 \`MUSE_WORKBENCH.md\` 走 Muse Workbench 后台协作，**严禁让用户手动复制提示词去网页版 Muse、手工上传素材或手工搬运下载**；且后台制作会直接从沙箱拉无压缩原片到 \`downloads/\`，**切勿在提示词中要求 Muse 上传临时存储或生成 48 小时公开下载链接**（否则会触发公开分享授权弹窗卡住流程）。
+2. **禁止退回手工操作与触发多余授权**：只要检测到 \`muse_config.json\`，必须按同目录 \`MUSE_WORKBENCH.md\` 走 Muse Workbench 后台协作（\`output\` 原生支持图片 \`.png/.jpg/.jpeg/.webp\`、视频 \`.mp4/.webm\` 与音频 \`.wav/.mp3/.m4a/.ogg/.flac\`，配音/音效可直接输出音频无需强转黑屏 MP4），**严禁让用户手动复制提示词去网页版 Muse、手工上传素材或手工搬运下载**；且后台制作会直接从沙箱拉无压缩原片到 \`downloads/\`，**切勿在提示词中要求 Muse 上传临时存储或生成 48 小时公开下载链接**（否则会触发公开分享授权弹窗卡住流程）。
 3. **固定本机命令**：优先直接运行全局命令 \`muse-workbench\`（若当前 shell PATH 未含 \`~/.local/bin\`，则使用 \`~/.local/bin/muse-workbench\`）：
    - 实时查看当前开启的能力：\`muse-workbench info --root <项目目录>\`
    - 提交并自动等待：\`muse-workbench task submit <draft.json> --root <项目目录> [--group <分组>] --wait\`

@@ -1,11 +1,11 @@
-import { museLimitKind, type DialogueProbe } from '../../shared/collaboration';
+import { museLimitKind, type DeliverableMediaKind, type DialogueProbe } from '../../shared/collaboration';
 
 export const REACT = /^(?:リアクションする|リアクションを追加|React|Add (?:a )?reaction|React to message|添加反应|添加表情|表态|回应|表情回应|表態|回應|新增回應|新增表情符號|加入表情回應|添加反應|表情回應)$/i;
 export const REPLY = /^(?:返信|返信する|メッセージに返信|Reply|Reply to message|回复|回覆|回复消息|回覆訊息)$/i;
 export const STOP = /^(?:stop(?: generating| response| generation)?|cancel generation|停止(?:生成|產生|回答|响应|回應|回覆)|中止生成|取消生成|生成を停止|応答を停止|生成を中止|回答を停止|停止)$/i;
 
 /** 仅检查最后一轮可见消息。取回成品时在同一轮内选取媒体，普通同步不读取资源地址。 */
-export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 'image' | 'video' }): string {
+export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: DeliverableMediaKind }): string {
   return String.raw`(() => {
     const skip = 'aside,nav,form,script,style,noscript,dialog,[role="dialog"],[role="menu"],[hidden],[inert],[aria-hidden="true"],.sr-only,.visually-hidden,[contenteditable="true"],input,textarea,select,svg';
     const visible = el => !el.closest(skip) && el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}) && el.getBoundingClientRect().height > 0;
@@ -31,8 +31,8 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
     function content(n) {
       if (n.nodeType === 3) return !!n.nodeValue.trim();
       if (n.nodeType !== 1 || !visible(n) || n.matches('time,[role="toolbar"]')) return false;
-      if (n.matches(button)) return !label(n) && !!n.innerText.trim() || /動画|画像|video|image|视频|影片|視訊|图片|圖片|[「『]/i.test(label(n));
-      if (n.matches('img,video')) return true;
+      if (n.matches(button)) return !label(n) && !!n.innerText.trim() || /動画|画像|音声|音频|音訊|video|image|audio|视频|影片|視訊|图片|圖片|[「『]/i.test(label(n));
+      if (n.matches('img,video,audio')) return true;
       return Array.from(n.childNodes).some(content);
     }
     function enclosingRow(b) {
@@ -67,11 +67,12 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
     const control = button + ',a,[role="link"],[role="menuitem"],[role="status"],[role="progressbar"],[role="toolbar"]';
     const secret = /(?:[a-z][\w+.-]*:\/\/|\/\/\S|www\.|\b(?:blob|data|mailto|file|javascript):|[\w.+-]+@[\w.-]+|(?:[a-z\d-]+\.)+(?:com|org|net|ai|io|cn|jp|dev|app|co|me|xyz)\b|\b(?:cookie|bearer|token|password|passwd|authorization|api[_ -]?key|session|otp|login)\b|登录|登入|口令|密[码碼]|验证码|驗證碼|密[钥鑰]|金鑰|凭证|憑證|令牌|パスワード|認証コード|秘密鍵|[a-z\d]{32,})/i;
     const safe = s => s.split(/\n/).map(line => line.trim()).filter(line => line && !secret.test(line)).join('\n').trim();
-    const options = [], media = [], elements = [], counts = {video:0,image:0};
+    const options = [], media = [], elements = [], counts = {video:0,image:0,audio:0};
     const video = 'video,[data-hatch-video-wrapper],[data-testid^="hatch-chat-attachment-presentation-video"]';
+    const audioEl = 'audio,[data-hatch-audio-wrapper],[data-testid^="hatch-chat-attachment-presentation-audio"]';
     const name = s => {
       const file = s.match(/[「『“"]([^」』”"]+)[」』”"]/)?.[1] || s;
-      return !secret.test(file) && /^[\p{L}\d _().-]{1,128}\.(?:mp4|mov|m4v|webm|jpe?g|png|webp|avif|gif|zip|pdf|wav|mp3)$/iu.test(file) ? file : '';
+      return !secret.test(file) && /^[\p{L}\d _().-]{1,128}\.(?:mp4|mov|m4v|webm|jpe?g|png|webp|avif|gif|zip|pdf|wav|mp3|m4a|ogg|flac)$/iu.test(file) ? file : '';
     };
     const positive = /^(?:继续|繼續|接受|[采採]用|[确確][认認]|修改|再修|重做|重新生成|重新產生|保留|选择|選擇|同意|拒[绝絕]|改用|Accept|Continue|Use |Revise|Fix |Try |Keep |Choose |Confirm|次へ|続ける|修正|再生成|承認|やり直す|採用|確認|選択)|(?:に進む|を修正|を採用|してください|を続ける)$/i;
     const tools = /^(?:下[载載]|复制|複製|分享|预览|預覽|更多|重[试試]|播放|[暂暫]停|停止|回复|回覆|其他选项|其他選項|ダウンロード|共有|プレビュー|コピー|回答をコピー|再生|一時停止|返信|その他のオプション|動画の長さ|Download|Copy|Share|Play|Pause|Stop|Reply|More options|Video duration)/i;
@@ -82,13 +83,14 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
       if (desc && (tools.test(desc) || action(el))) return '';
       const filename = name(desc);
       const kind = el.matches(video) || /動画|视频|影片|視訊|open (?:animated )?video|\.(mp4|mov|m4v|webm)$/i.test(desc) || /\.(mp4|mov|m4v|webm)$/i.test(filename) ? 'video' :
+        el.matches(audioEl) || /音声|音频|音訊|open audio|\.(wav|mp3|m4a|ogg|flac)$/i.test(desc) || /\.(wav|mp3|m4a|ogg|flac)$/i.test(filename) ? 'audio' :
         el.matches('img') || /画像|图片|圖片|open image/i.test(desc) || /\.(jpe?g|png|webp|avif|gif)$/i.test(filename) ? 'image' : '';
       if (kind) {
         const r = el.getBoundingClientRect();
-        if (kind === 'video' || desc || r.width >= 120 && r.height >= 90) {
+        if (kind === 'video' || kind === 'audio' || desc || r.width >= 120 && r.height >= 90) {
           elements.push(el);
           counts[kind]++;
-          media.push({kind,label:filename || (kind === 'video' ? '视频 ' : '图片 ') + counts[kind]});
+          media.push({kind,label:filename || (kind === 'video' ? '视频 ' : kind === 'audio' ? '音频 ' : '图片 ') + counts[kind]});
         }
         return '\n';
       }
@@ -120,7 +122,7 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
         JSON.stringify(sample) !== ${JSON.stringify(JSON.stringify(result.sample))}) return null;
       const matches = elements.filter((_, i) => media[i].kind === '${result.kind}');
       if (matches.length !== 1) return null;
-      const tag = '${result.kind === 'video' ? 'video' : 'img'}';
+      const tag = '${result.kind === 'video' ? 'video' : result.kind === 'audio' ? 'audio' : 'img'}';
       const nodes = matches[0].matches(tag) ? matches : Array.from(matches[0].querySelectorAll(tag)).filter(visible);
       if (nodes.length !== 1) return null;
       const node = nodes[0];

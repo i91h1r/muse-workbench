@@ -2,7 +2,7 @@ import { join } from 'node:path';
 import { app, dialog, ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import { realpath } from 'node:fs/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CliWorkerKind, CustomAgentRuleTarget, DeskAction, DialogueTarget, DialogueProbe, SendResult } from '../../shared/collaboration';
+import type { CliWorkerKind, CustomAgentRuleTarget, DeliverableMediaKind, DeskAction, DialogueTarget, DialogueProbe, SendResult } from '../../shared/collaboration';
 import type { WorkspaceWindowManager } from '../browser/windowManager';
 import { IPC_CHANNELS } from '../../shared/ipc';
 import {
@@ -68,7 +68,7 @@ export function registerProjectDesk(
     if (!canSend(target) || !view?.sendPrompt) return 'missing';
     return view.sendPrompt(target.url, prompt, preview, files);
   };
-  const collect = async (target: DialogueTarget, prompt: string, sample: DialogueProbe, kind: 'image' | 'video') => {
+  const collect = async (target: DialogueTarget, prompt: string, sample: DialogueProbe, kind: DeliverableMediaKind) => {
     const view = findTab(target)?.view;
     if (!canSend(target) || !view?.collectResult) return null;
     return view.collectResult(target.url, prompt, sample, kind);

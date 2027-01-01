@@ -21,7 +21,7 @@ const strings = (a: string[], max: number) =>
 function validContent(r: DialogueContent) {
   return r && plain(r.text) && r.text.length <= 12000 && strings(r.options, 12) &&
     strings(r.expires, 20) && Array.isArray(r.media) && r.media.length <= 20 &&
-    r.media.every(m => m && ['video', 'image'].includes(m.kind) && plain(m.label) && m.label.length <= 160);
+    r.media.every(m => m && ['video', 'image', 'audio'].includes(m.kind) && plain(m.label) && m.label.length <= 160);
 }
 
 function validApproval(a: NonNullable<MuseDialogue['approval']>): boolean {

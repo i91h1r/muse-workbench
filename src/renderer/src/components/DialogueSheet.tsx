@@ -22,7 +22,7 @@ function Preview({ value }: { value: Probe }) {
       {value.streaming && <p className="text-[#594AE0] font-bold">Muse 正在回复，可以先开启同步。</p>}
       <p className="whitespace-pre-wrap">{value.text}</p>
       {value.options.map((option, i) => <p key={i} className="text-[#594AE0] font-semibold">{i + 1}. {option}</p>)}
-      {value.media.map((item, i) => <p key={i}>{item.kind === 'video' ? '视频' : '图片'} · {item.label}</p>)}
+      {value.media.map((item, i) => <p key={i}>{item.kind === 'video' ? '视频' : item.kind === 'audio' ? '音频' : '图片'} · {item.label}</p>)}
       {!!value.expires.length && <p className="text-[#845208]">过期时间 · {value.expires.join('、')}</p>}
     </div>
   );

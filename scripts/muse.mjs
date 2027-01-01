@@ -101,10 +101,11 @@ function validate(task, root, dirs, downloads) {
   }
   const { duration, aspect_ratio, resolution } = task;
   const video = /\.(mp4|webm)$/i.test(task.output || '');
+  const audio = /\.(wav|mp3|m4a|ogg|flac)$/i.test(task.output || '');
   const musePool = task.pool === 'accounts' || task.pool === 'api';
-  if (duration !== undefined && (!musePool || !video || !Number.isSafeInteger(duration) || duration < 1)) fail('请填写后台视频的正整数时长');
+  if (duration !== undefined && (!musePool || !(video || audio) || !Number.isSafeInteger(duration) || duration < 1)) fail('请填写后台视频或音频的正整数时长');
   if (resolution !== undefined && (!musePool || !video || typeof resolution !== 'string' || !/^[1-9]\d{2,3}p$/i.test(resolution))) fail('请核对后台视频分辨率');
-  if (aspect_ratio !== undefined && (!musePool || !['9:16','16:9','1:1'].includes(aspect_ratio))) fail('请核对后台任务画幅');
+  if (aspect_ratio !== undefined && (!musePool || audio || !['9:16','16:9','1:1'].includes(aspect_ratio))) fail('请核对后台任务画幅');
   if (task.parent !== undefined) fail('后续版本由工作台创建');
   if (task.after !== undefined && (!text(task.after) || !/^[A-Za-z0-9_-]{1,64}$/.test(task.after) ||
       task.after.toLowerCase() === task.id.toLowerCase())) fail('前置片段编号无效');
@@ -119,8 +120,8 @@ function validate(task, root, dirs, downloads) {
     if (task.pool === 'cli') {
       if (refs.length > 16) fail('本地 CLI 协作任务最多引用 16 份参考文件');
     } else if (!task.pool && (!text(task.account) || task.account.trim() !== task.account) ||
-        refs.length > 8 || !/\.(mp4|webm|png|jpe?g|webp)$/i.test(task.output)) {
-      fail('请指定账号、成品名及最多 8 份素材');
+        refs.length > 8 || !/\.(mp4|webm|png|jpe?g|webp|wav|mp3|m4a|ogg|flac)$/i.test(task.output)) {
+      fail('请指定账号、图片/视频/音频成品名及最多 8 份素材');
     }
   }
   for (const ref of refs) {
@@ -129,7 +130,7 @@ function validate(task, root, dirs, downloads) {
   }
   if (duration || resolution || aspect_ratio) {
     const counts = { 图: 0, 视频: 0, 音频: 0 };
-    for (const ref of refs) counts[/\.(mp4|webm|mov)$/i.test(ref) ? '视频' : /\.(wav|mp3)$/i.test(ref) ? '音频' : '图']++;
+    for (const ref of refs) counts[/\.(mp4|webm|mov)$/i.test(ref) ? '视频' : /\.(wav|mp3|m4a|ogg|flac)$/i.test(ref) ? '音频' : '图']++;
     for (const [label, type, i] of task.prompt.matchAll(/\[(图|视频|音频)(\d+)\]/g)) {
       if (!/^[1-9]\d*$/.test(i) || Number(i) > counts[type]) fail('提示词引用了未提供的附件 ' + label);
     }

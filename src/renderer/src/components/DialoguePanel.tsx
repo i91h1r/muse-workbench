@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowUpRight, Check, Film, Image as ImageIcon, MessageCircle, ShieldAlert, X } from 'lucide-react';
+import { ArrowUpRight, Check, Film, Image as ImageIcon, MessageCircle, Music, ShieldAlert, X } from 'lucide-react';
 import { limitLabels, type ProjectTask } from '../../../shared/collaboration';
 
 export function dialogueBadge(task: ProjectTask) {
@@ -136,7 +136,7 @@ export function DialoguePanel({ task, open, stop, onDecideApproval }: {
         {item.text && <p className="leading-[1.7] whitespace-pre-wrap select-text break-words">{item.text}</p>}
         {!!item.media.length && <div className="flex flex-wrap gap-2">
           {item.media.map((m,i) => <span key={i} className="dialogue-media select-text">
-            {m.kind === 'video' ? <Film size={13} /> : <ImageIcon size={13} />}
+            {m.kind === 'video' ? <Film size={13} /> : m.kind === 'audio' ? <Music size={13} /> : <ImageIcon size={13} />}
             <span className="truncate" title={m.label}>{m.label}</span>
           </span>)}
         </div>}

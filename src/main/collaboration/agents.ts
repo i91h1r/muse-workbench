@@ -109,8 +109,23 @@ async function reviewMedia(project: ProjectView, task: ProjectTask, cwd: string,
   const file = join(dir, task.file);
   const ext = extname(file).toLowerCase();
   const video = ['.mp4', '.webm'].includes(ext);
-  const format = ext === '.mp4' ? 'mov' : ext === '.webm' ? 'matroska' : 'image2pipe';
+  const audio = ['.wav', '.mp3', '.m4a', '.ogg', '.flac'].includes(ext);
   const options = { cwd, signal, timeout: 45000, maxBuffer: 64 * 1024, env: { PATH: '/usr/bin:/bin' } };
+  if (audio) {
+    const audioFormat =
+      ext === '.wav' ? 'wav' : ext === '.mp3' ? 'mp3' : ext === '.m4a' ? 'mov' : ext === '.ogg' ? 'ogg' : 'flac';
+    const probe = await exec(
+      await binary('ffprobe', project.root),
+      ['-v', 'error', '-protocol_whitelist', 'file', '-f', audioFormat, '-i', file, '-select_streams', 'a:0',
+        '-show_entries', 'stream=codec_name,sample_rate,channels:format=duration', '-of', 'json'],
+      options,
+    );
+    const metadata = JSON.parse(probe.stdout);
+    const seconds = Number(metadata.format?.duration);
+    if (!Number.isFinite(seconds) || seconds <= 0 || !metadata.streams?.[0]?.codec_name) throw new Error('无法解码音频成品');
+    return metadata;
+  }
+  const format = ext === '.mp4' ? 'mov' : ext === '.webm' ? 'matroska' : 'image2pipe';
   const input = ['-v', 'error', '-protocol_whitelist', 'file', '-f', format, '-i', file];
   let metadata;
   let filter = 'scale=1024:-2:force_original_aspect_ratio=decrease';

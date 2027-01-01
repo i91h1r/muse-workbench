@@ -8,6 +8,7 @@ import {
   v6DispatchGuide,
   v7PoolGuide,
   v9PoolGuide,
+  v10DispatchGuide,
 } from '../../shared/collaboration';
 
 export const originalGuide = `# Muse Workbench 项目协作
@@ -90,7 +91,7 @@ ${v7PoolGuide}
 export const v8Guide = v7Guide + '\n' + GENERATION_GUIDE + '\n';
 
 export const v8MultiGuide =
-  v6Guide.replace(v6DispatchGuide, DISPATCH_GUIDE) +
+  v6Guide.replace(v6DispatchGuide, v10DispatchGuide) +
   `
 ## 后台制作
 
@@ -102,6 +103,20 @@ ${GENERATION_GUIDE}
 export const v9Guide =
   v8MultiGuide +
   `
+## 本地 CLI 协作 Agent
+
+${CLI_WORKERS_GUIDE}
+`;
+
+export const v10Guide =
+  v6Guide.replace(v6DispatchGuide, v10DispatchGuide) +
+  `
+## 后台制作
+
+${POOL_GUIDE}
+
+${GENERATION_GUIDE}
+
 ## 本地 CLI 协作 Agent
 
 ${CLI_WORKERS_GUIDE}

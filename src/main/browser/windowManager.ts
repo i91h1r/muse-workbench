@@ -25,7 +25,7 @@ export interface ManagedViewHandle {
   probeMuseTaskStatus?(): Promise<MusePageProbeSnapshot | null>;
   readDialogue?(url: string, prompt?: string): Promise<DialogueProbe>;
   sendPrompt?(url: string, prompt: string, preview: DialogueProbe, files?: string[]): Promise<SendResult>;
-  collectResult?(url: string, prompt: string, sample: DialogueProbe, kind: 'image' | 'video'): Promise<Uint8Array | null>;
+  collectResult?(url: string, prompt: string, sample: DialogueProbe, kind: 'image' | 'video' | 'audio'): Promise<Uint8Array | null>;
   getBlobMeta?(blobUrl: string): Promise<{ ok: boolean; size: number; mimeType: string; error?: string }>;
   readBlobChunk?(blobUrl: string, start: number, end: number): Promise<Uint8Array | null>;
   extractPendingTexts?(targetLang: TranslateTargetLang): Promise<ExtractedPageTexts>;

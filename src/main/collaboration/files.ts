@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   CLI_WORKER_KINDS,
   CONFIG_NAME,
+  DELIVERABLE_OUTPUT_RE,
   GUIDE_NAME,
   type CliWorkerKind,
   type ProjectConfig,
@@ -102,8 +103,8 @@ export function validateTask(raw: TaskInput): TaskInput {
     if (raw.pool === 'cli') {
       if (refs.length > 16) throw new Error('本地 CLI 协作任务最多引用 16 份参考文件');
     } else if (!raw.pool && (!raw.account || raw.account !== raw.account.trim()) ||
-        refs.length > 8 || !/\.(mp4|webm|png|jpe?g|webp)$/i.test(raw.output)) {
-      throw new Error('独立生成需指定账号、图片或视频成品名，最多 8 份素材');
+        refs.length > 8 || !DELIVERABLE_OUTPUT_RE.test(raw.output)) {
+      throw new Error('独立生成需指定账号、图片/视频/音频成品名，最多 8 份素材');
     }
   }
   return {

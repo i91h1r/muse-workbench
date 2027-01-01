@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { museLimitKind, type ProjectTask, type PublicUpload } from '../../shared/collaboration';
+import {
+  museLimitKind,
+  outputMediaKind,
+  type DeliverableMediaKind,
+  type ProjectTask,
+  type PublicUpload,
+} from '../../shared/collaboration';
 import { parseQuotaRetryAtFromText, parseRetryAfterHeader } from '../../shared/museQuota';
 import { loadUploads } from '../browser/museComposer';
 import type { Inspection, PoolWorker } from '../collaboration/pool';
@@ -59,7 +65,7 @@ export interface ProtocolClientLike {
 
 export interface GeneratedMediaCandidate {
   path: string;
-  kind: 'image' | 'video';
+  kind: DeliverableMediaKind;
   mime: string;
 }
 
@@ -83,14 +89,17 @@ function normalizeSandboxPath(raw: unknown): string | null {
 
 const VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif']);
+const AUDIO_EXTS = new Set(['.wav', '.mp3', '.m4a', '.ogg', '.flac', '.aac']);
 
-function inferKind(resource: Record<string, unknown>, uri: string): 'image' | 'video' | null {
+function inferKind(resource: Record<string, unknown>, uri: string): DeliverableMediaKind | null {
   const mime = String(resource.mime ?? resource.mime_type ?? '').toLowerCase();
   if (mime.startsWith('video/')) return 'video';
   if (mime.startsWith('image/')) return 'image';
+  if (mime.startsWith('audio/')) return 'audio';
   const ext = path.posix.extname(uri).toLowerCase();
   if (VIDEO_EXTS.has(ext)) return 'video';
   if (IMAGE_EXTS.has(ext)) return 'image';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
   return null;
 }
 
@@ -134,6 +143,7 @@ export function extractGeneratedMediaCandidates(
     obj.media_path ??
     obj.image_path ??
     obj.video_path ??
+    obj.audio_path ??
     metaObj?.path ??
     metaObj?.uri ??
     metaObj?.url;
@@ -423,7 +433,7 @@ export interface NativeProtocolWorkerOptions {
  * - 精准识别额度耗尽并触发 ProjectDesk 自动重建上下文与切备用号
  */
 export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): PoolWorker {
-  const expectKind: 'video' | 'image' = /\.(mp4|webm)$/i.test(opts.task.output) ? 'video' : 'image';
+  const expectKind: DeliverableMediaKind = outputMediaKind(opts.task.output);
 
   let client: ProtocolClientLike | null = null;
   let fallbackWorker: PoolWorker | null = null;
@@ -462,7 +472,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     options: string[];
     expires: string[];
     streaming: boolean;
-    media: Array<{ kind: 'video' | 'image'; label: string }>;
+    media: Array<{ kind: DeliverableMediaKind; label: string }>;
   } | null = null;
   // 生产环境不对慢速生成或长视频设固定时长上限，仅依靠 Muse 状态事件与 Noise 心跳保活判活；
   // 若调用方/单测显式传入 maxGenerationMs，则按其执行。
@@ -994,7 +1004,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
             options: [],
             expires: [],
             streaming: false,
-            media: [{ kind: expectKind, label: expectKind === 'video' ? '视频' : '图片' }],
+            media: [{ kind: expectKind, label: expectKind === 'video' ? '视频' : expectKind === 'audio' ? '音频' : '图片' }],
           };
         }
         return {

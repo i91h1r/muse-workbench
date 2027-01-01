@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { WebContents } from 'electron';
-import type { DialogueProbe, ProjectTask } from '../../shared/collaboration';
+import { outputMediaKind, type DialogueProbe, type ProjectTask } from '../../shared/collaboration';
 import type { Inspection, PoolWorker } from '../collaboration/pool';
 import { buildComposerScript, sendMusePrompt } from './museComposer';
 import { buildMuseTaskProbeScript } from './museTaskMonitor';
@@ -48,7 +48,7 @@ export function productionPage(wc:WebContents, task:ProjectTask, readDialogue:(u
   let url='';
   const current=()=>!wc.isDestroyed() && !wc.isLoadingMainFrame() && wc.getURL().startsWith('https://muse.ai/');
   const close=()=>{ if (!wc.isDestroyed()) wc.close({waitForBeforeUnload:false}); };
-  const kind=/\.(mp4|webm)$/i.test(task.output)?'video':'image';
+  const kind = outputMediaKind(task.output);
   wc.setWindowOpenHandler(()=>({action:'deny'}));
   wc.setAudioMuted(true);
   wc.setBackgroundThrottling(false);

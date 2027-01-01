@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { museLimitKind, type ProjectTask } from '../../shared/collaboration';
+import { AUDIO_OUTPUT_RE, museLimitKind, type ProjectTask } from '../../shared/collaboration';
 import { generationSettings } from '../../shared/generation';
 import { loadUploads } from '../browser/museComposer';
 import type { PoolWorker } from './pool';
@@ -35,6 +35,9 @@ const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-zA
 // 只使用两种服务公开的 /v1 任务接口。目标地址和授权来自本机设置，项目 JSON 不能指定。
 export function serviceWorker(base: string, key: string, task: ProjectTask, project = '', protocolOnly = false): PoolWorker {
   const api = serviceUrl(base);
+  if (AUDIO_OUTPUT_RE.test(task.output)) {
+    throw new Error('兼容 API 服务暂不支持音频成品，请改用本机账号池（pool: "accounts"）');
+  }
   const controller = new AbortController();
   const video = /\.(mp4|webm)$/i.test(task.output);
   const kind = video ? 'video' : 'image';

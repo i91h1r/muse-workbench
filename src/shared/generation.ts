@@ -1,4 +1,8 @@
-import type { TaskInput } from './collaboration';
+import {
+  AUDIO_OUTPUT_RE,
+  VIDEO_OUTPUT_RE,
+  type TaskInput,
+} from './collaboration';
 
 // 按 lichao199208/muse2api 4cbb627 的 app/muse_engine/prompts.py 移植。
 // 附件按类型分别编号，位置按上传顺序计算。未指定的规格不向原文追加默认值。
@@ -14,7 +18,7 @@ export function generationSettings({ duration, aspect_ratio, resolution }: TaskI
 export function referenceLabels(references: string[]) {
   const counts = { 图: 0, 视频: 0, 音频: 0 };
   return references.map(file => {
-    const kind = /\.(mp4|webm|mov)$/i.test(file) ? '视频' : /\.(wav|mp3)$/i.test(file) ? '音频' : '图';
+    const kind = /\.(mp4|webm|mov)$/i.test(file) ? '视频' : AUDIO_OUTPUT_RE.test(file) ? '音频' : '图';
     return '[' + kind + ++counts[kind] + ']';
   });
 }
@@ -22,16 +26,17 @@ export function referenceLabels(references: string[]) {
 export function validateGeneration(task: TaskInput) {
   const { duration, aspect_ratio, resolution } = task;
   if (duration === undefined && aspect_ratio === undefined && resolution === undefined) return;
-  const video = /\.(mp4|webm)$/i.test(task.output);
+  const video = VIDEO_OUTPUT_RE.test(task.output);
+  const audio = AUDIO_OUTPUT_RE.test(task.output);
   if (!task.pool || task.pool === 'cli') throw new Error('独立生成参数仅适用于后台制作任务');
-  if (duration !== undefined && (!video || !Number.isSafeInteger(duration) || duration < 1)) {
-    throw new Error('duration 仅适用于视频，请填写正整数秒数');
+  if (duration !== undefined && (!(video || audio) || !Number.isSafeInteger(duration) || duration < 1)) {
+    throw new Error('duration 仅适用于视频或音频，请填写正整数秒数');
   }
   if (resolution !== undefined && (!video || typeof resolution !== 'string' || !/^[1-9]\d{2,3}p$/i.test(resolution))) {
     throw new Error('resolution 仅适用于视频，请填写如 1080p 的分辨率');
   }
-  if (aspect_ratio !== undefined && !['9:16','16:9','1:1'].includes(aspect_ratio)) {
-    throw new Error('aspect_ratio 请填写 9:16、16:9 或 1:1');
+  if (aspect_ratio !== undefined && (audio || !['9:16','16:9','1:1'].includes(aspect_ratio))) {
+    throw new Error('aspect_ratio 仅适用于图片或视频，请填写 9:16、16:9 或 1:1');
   }
   const labels = referenceLabels(task.references ?? []);
   for (const [label] of task.prompt.matchAll(/\[(?:图|视频|音频)\d+\]/g)) {
@@ -42,8 +47,9 @@ export function validateGeneration(task: TaskInput) {
 export function generationPrompt(task: TaskInput) {
   const { duration, aspect_ratio, resolution, references, prompt } = task;
   if (task.pool !== 'accounts' || !(duration || aspect_ratio || resolution)) return prompt;
-  const video = /\.(mp4|webm)$/i.test(task.output);
-  const specs = [video ? '生成一段视频' : '生成一张图片'];
+  const video = VIDEO_OUTPUT_RE.test(task.output);
+  const audio = AUDIO_OUTPUT_RE.test(task.output);
+  const specs = [video ? '生成一段视频' : audio ? '生成一段音频' : '生成一张图片'];
   if (duration) specs.push('时长 ' + duration + ' 秒');
   if (aspect_ratio) specs.push(aspect_ratio + ({ '9:16': ' 竖屏', '16:9': ' 横屏', '1:1': ' 正方形' })[aspect_ratio]);
   if (resolution) specs.push(resolution);

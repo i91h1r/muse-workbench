@@ -294,7 +294,7 @@ class ElectronManagedView implements ManagedViewHandle {
     return sendMusePrompt(this.rawView.webContents, url, prompt, preview, files);
   }
 
-  collectResult(url: string, prompt: string, sample: DialogueProbe, kind: 'image' | 'video') {
+  collectResult(url: string, prompt: string, sample: DialogueProbe, kind: 'image' | 'video' | 'audio') {
     return collectMuseResult(this.rawView.webContents, url, prompt, sample, kind);
   }
 

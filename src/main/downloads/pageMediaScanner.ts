@@ -129,19 +129,20 @@ export function detectMediaFromMagicBytes(
 ): { mimeType: string; ext: string } | null {
   if (!buf || buf.length < 3) return null;
 
-  // RIFF....WEBP
+  // RIFF....WEBP / RIFF....WAVE
   if (
     buf.length >= 12 &&
     buf[0] === 0x52 &&
     buf[1] === 0x49 &&
     buf[2] === 0x46 &&
-    buf[3] === 0x46 &&
-    buf[8] === 0x57 &&
-    buf[9] === 0x45 &&
-    buf[10] === 0x42 &&
-    buf[11] === 0x50
+    buf[3] === 0x46
   ) {
-    return { mimeType: 'image/webp', ext: '.webp' };
+    if (buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+      return { mimeType: 'image/webp', ext: '.webp' };
+    }
+    if (buf[8] === 0x57 && buf[9] === 0x41 && buf[10] === 0x56 && buf[11] === 0x45) {
+      return { mimeType: 'audio/wav', ext: '.wav' };
+    }
   }
 
   // PNG: 89 50 4E 47 0D 0A 1A 0A
@@ -177,6 +178,21 @@ export function detectMediaFromMagicBytes(
     return { mimeType: 'image/gif', ext: '.gif' };
   }
 
+  // M4A / M4B (ISO BMFF audio): ....ftypM4A  / ....ftypM4B
+  if (
+    buf.length >= 12 &&
+    buf[4] === 0x66 &&
+    buf[5] === 0x74 &&
+    buf[6] === 0x79 &&
+    buf[7] === 0x70 &&
+    buf[8] === 0x4d &&
+    buf[9] === 0x34 &&
+    (buf[10] === 0x41 || buf[10] === 0x42) &&
+    buf[11] === 0x20
+  ) {
+    return { mimeType: 'audio/mp4', ext: '.m4a' };
+  }
+
   // MP4 / QuickTime: ....ftyp
   if (buf.length >= 8 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
     return { mimeType: 'video/mp4', ext: '.mp4' };
@@ -185,6 +201,24 @@ export function detectMediaFromMagicBytes(
   // WebM / Matroska: 1A 45 DF A3
   if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
     return { mimeType: 'video/webm', ext: '.webm' };
+  }
+
+  // OGG: OggS
+  if (buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
+    return { mimeType: 'audio/ogg', ext: '.ogg' };
+  }
+
+  // FLAC: fLaC
+  if (buf.length >= 4 && buf[0] === 0x66 && buf[1] === 0x4c && buf[2] === 0x61 && buf[3] === 0x43) {
+    return { mimeType: 'audio/flac', ext: '.flac' };
+  }
+
+  // MP3: ID3 tag or MPEG audio frame sync (must run after JPEG FF D8 FF check)
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x44 && buf[2] === 0x33) ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0 && (buf[1] & 0x06) !== 0)
+  ) {
+    return { mimeType: 'audio/mpeg', ext: '.mp3' };
   }
 
   // PDF: %PDF-

@@ -4,8 +4,8 @@ import { basename, extname, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   CAPABILITIES_NAME, CLI_WORKER_COMMANDS, CLI_WORKER_KINDS, CLI_WORKER_LABELS,
-  CONFIG_NAME as CONFIG, GUIDE_NAME, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
-  type CliWorkersSettings, type DeskState, type ProjectCapabilitiesSnapshot, type ProjectChoice, type ProjectConfig,
+  CONFIG_NAME as CONFIG, GUIDE_NAME, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
+  type CliWorkersSettings, type DeliverableMediaKind, type DeskState, type ProjectCapabilitiesSnapshot, type ProjectChoice, type ProjectConfig,
   type ProjectTask, type ProjectView, type TaskInput, type TaskUpdate, type DeskAction, type DialogueTarget,
   type SendResult, type DialogueProbe, type AgentSettings, type AgentName, type PoolInput, museLimitKind, limitLabels,
 } from '../../shared/collaboration';
@@ -17,7 +17,7 @@ import { CliWorkerManager, validateCliWorkersSettings, type ActiveCliRun } from 
 import { checkWorkflow, fileHash, hash, issue, referenceStamp, stage, successor, validateAnswer } from './workflow';
 import { directory, inspectPath, message, readSmall, saveFile, validateConfig, validateTask } from './files';
 import { detectMediaFromMagicBytes } from '../downloads/pageMediaScanner';
-import { dialogueGuide, guide, originalGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide } from './guide';
+import { dialogueGuide, guide, originalGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide, v9Guide, v10Guide } from './guide';
 import { confirmedQuotaFailure, manualReply, nextDialogue, observe, stopReason, validateDialogue, type ReadDialogue, type Subscription } from './dialogue';
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
@@ -41,7 +41,7 @@ type Route = {
   active?: { key: string; job: Job; preventRetry?: boolean }; hold?: string; portable: boolean; depleted?: boolean;
 };
 type SendPrompt = (target: DialogueTarget, prompt: string, preview: DialogueProbe, files: string[]) => Promise<SendResult>;
-type Collect = (target: DialogueTarget, prompt: string, sample: DialogueProbe, kind: 'image' | 'video') => Promise<Uint8Array | null>;
+type Collect = (target: DialogueTarget, prompt: string, sample: DialogueProbe, kind: DeliverableMediaKind) => Promise<Uint8Array | null>;
 const reasons = {
   ...limitLabels,
   attachment: '附件未能核对，请检查格式、文件大小和上传状态',
@@ -412,7 +412,7 @@ export class ProjectDesk {
       throw new Error('目录配置已变化，请重新选择项目文件夹');
     }
     const rules = await readSmall(root, GUIDE_NAME);
-    if (rules !== undefined && ![originalGuide, dialogueGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide, guide].includes(rules)) throw new Error('已有不同内容的 ' + GUIDE_NAME + '，未覆盖');
+    if (rules !== undefined && ![originalGuide, dialogueGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide, v9Guide, v10Guide, guide].includes(rules)) throw new Error('已有不同内容的 ' + GUIDE_NAME + '，未覆盖');
     if (registered) await protectReceipts(root, registered.config, config);
     if (config.groupsDir) {
       if (!await inspectPath(root, config.groupsDir, true)) {
@@ -1432,7 +1432,7 @@ export class ProjectDesk {
         }
         if (next?.state==='failed') throw new Error('生成失败，请核对原回复');
         if (next?.state==='reply' && stable && sample.media.length) {
-          const kind=/\.(mp4|webm)$/i.test(task.output)?'video':'image';
+          const kind = outputMediaKind(task.output);
           const media=sample.media.filter(m=>m.kind===kind);
           if (media.length!==1) throw new Error('没有唯一匹配成品，请核对');
           if ((l.downloads ?? 0)>=3) throw new Error('下载成品中断，请核对原任务，勿重发');
@@ -1596,7 +1596,9 @@ export class ProjectDesk {
     if (!data?.length) throw new Error('无法确认成品或格式不符，请检查原对话');
     const original = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     const result = ext === '.png' ? await asPng(original) : original;
-    if (detectMediaFromMagicBytes(result)?.ext !== ext) {
+    const detectedExt = detectMediaFromMagicBytes(result)?.ext;
+    const extMatches = detectedExt === ext || (ext === '.m4a' && detectedExt === '.mp4');
+    if (!extMatches) {
       throw new Error('无法确认成品或格式不符，请检查原对话');
     }
     await folder(root);
@@ -1629,8 +1631,7 @@ export class ProjectDesk {
 
   private async collectResult(project: ProjectView, task: ProjectTask, route: Route,
     sample: Extract<DialogueProbe, {text: string}>, collect: Collect) {
-    const ext = extname(task.output).toLowerCase();
-    const kind = ext === '.mp4' || ext === '.webm' ? 'video' : 'image';
+    const kind = outputMediaKind(task.output);
     const media = sample.media.filter(m => m.kind === kind);
     if (!media.length) return false;
     try {

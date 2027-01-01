@@ -21,6 +21,7 @@ import {
   type ProtocolClientLike,
 } from '../../src/main/protocol/protocolWorker';
 import { parseAgentDecisionJson } from '../../src/main/collaboration/agents';
+import { detectMediaFromMagicBytes } from '../../src/main/downloads/pageMediaScanner';
 import { nextDialogue } from '../../src/main/collaboration/dialogue';
 import { describeTask } from '../../src/shared/taskProgress';
 
@@ -1028,15 +1029,17 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
   });
 
   it('prevents last-credit video deadlock, ignores non-media & foreign device events, reconnects on collect, and cancels cleanly without leaks', async () => {
-    // 1) Non-media sandbox paths (.json/.txt/.wav) must NOT be misclassified as images
+    // 1) Non-media sandbox paths (.json/.txt) must be ignored, while audio (.wav) is classified as audio (never image)
     const filtered = extractGeneratedMediaCandidates({
       resources: [
         { path: 'sandbox://workspace/out/meta.json' },
+        { path: 'sandbox://workspace/out/notes.txt', mime: 'text/plain' },
         { path: 'sandbox://workspace/out/audio.wav', mime: 'audio/wav' },
         { path: 'sandbox://workspace/out/real.png', mime: 'image/png' },
       ],
     });
     expect(filtered).toEqual([
+      { path: 'sandbox://workspace/out/audio.wav', kind: 'audio', mime: 'audio/wav' },
       { path: 'sandbox://workspace/out/real.png', kind: 'image', mime: 'image/png' },
     ]);
 
@@ -1816,6 +1819,172 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
       expect(followRes.result.state).toBe('review');
       expect(followRes.result.needsAnswer).toBe(true);
       expect(String(followRes.result.file)).toContain('EP03_VO_Act2_v1.mp4');
+    } finally {
+      desk.dispose();
+      db.close();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('supports native audio deliverables (.wav/.mp3/.m4a/.ogg/.flac) across magic bytes, protocol worker, ProjectDesk, and muse.mjs', async () => {
+    const wavBytes = Buffer.from('524946462400000057415645666d7420100000000100010080bb000000770100020010006461746100000000', 'hex');
+    const mp3Id3Bytes = Buffer.from('49443303000000000000fffb90640000', 'hex');
+    const mp3FrameBytes = Buffer.from('fffb906400000000', 'hex');
+    const m4aBytes = Buffer.from('00000018667479704d344120000000004d34412069736f6d', 'hex');
+    const oggBytes = Buffer.from('4f67675300020000000000000000', 'hex');
+    const flacBytes = Buffer.from('664c61430000002210001000', 'hex');
+    const jpegBytes = Buffer.from('ffd8ffe000104a4649460001', 'hex');
+
+    expect(detectMediaFromMagicBytes(wavBytes)).toEqual({ mimeType: 'audio/wav', ext: '.wav' });
+    expect(detectMediaFromMagicBytes(mp3Id3Bytes)).toEqual({ mimeType: 'audio/mpeg', ext: '.mp3' });
+    expect(detectMediaFromMagicBytes(mp3FrameBytes)).toEqual({ mimeType: 'audio/mpeg', ext: '.mp3' });
+    expect(detectMediaFromMagicBytes(m4aBytes)).toEqual({ mimeType: 'audio/mp4', ext: '.m4a' });
+    expect(detectMediaFromMagicBytes(oggBytes)).toEqual({ mimeType: 'audio/ogg', ext: '.ogg' });
+    expect(detectMediaFromMagicBytes(flacBytes)).toEqual({ mimeType: 'audio/flac', ext: '.flac' });
+    expect(detectMediaFromMagicBytes(jpegBytes)).toEqual({ mimeType: 'image/jpeg', ext: '.jpg' });
+
+    // Protocol extraction recognizes sandbox audio deliverables
+    const extracted = extractGeneratedMediaCandidates({
+      data: {
+        files: [
+          { path: 'sandbox://workspace/out/EP03_VO_Act1.wav', mime: 'audio/wav' },
+          { path: 'sandbox://workspace/user/ref.wav', mime: 'audio/wav' },
+        ],
+      },
+    });
+    expect(extracted).toEqual([{ path: 'sandbox://workspace/out/EP03_VO_Act1.wav', kind: 'audio', mime: 'audio/wav' }]);
+
+    // Protocol worker delivers native .wav audio
+    const audioFake = new FakeProtocolClient();
+    audioFake.downloadData = new Uint8Array(wavBytes);
+    const audioWorker = createNativeProtocolWorker({
+      task: makeTask({ output: 'EP03_VO_Act1.wav', duration: 15 }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      clientFactory: () => audioFake,
+    });
+    await audioWorker.inspect();
+    await audioWorker.submit(null, []);
+    const nid = String(audioFake.streamPayloads[0]?.node_id ?? '');
+    audioFake.events.push(
+      {
+        seq: 1,
+        event: 'delta.presentation',
+        payload: {
+          chat_context: { device_id: nid },
+          data: { audio_path: 'sandbox://workspace/out/EP03_VO_Act1.wav', mime: 'audio/wav' },
+        },
+      },
+      { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, status: 'completed' } },
+    );
+    const rep = await audioWorker.read();
+    expect(rep.progress).toBe(100);
+    expect(rep.sample && 'media' in rep.sample ? rep.sample.media : []).toEqual([{ kind: 'audio', label: '音频' }]);
+    const bytes = await audioWorker.collect(rep.sample);
+    expect(Buffer.from(bytes!)).toEqual(wavBytes);
+    audioWorker.close();
+
+    // Full ProjectDesk + muse.mjs submission & delivery for .wav audio
+    const cli = fileURLToPath(new URL('../../scripts/muse.mjs', import.meta.url));
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'muse-audio-e2e-'));
+    const db = openAppDatabase(':memory:');
+    const desk = new ProjectDesk(db, undefined, {
+      name: (id) => (id === 'acc-1' ? 'Muse-01' : undefined),
+      open: async () => ({
+        inspect: async () => ({ state: 'ready', preview: null }),
+        submit: async () => ({ state: 'sent' }),
+        read: async () => ({
+          progress: 100,
+          settled: true,
+          sample: {
+            text: '干声录制完成',
+            options: [],
+            expires: [],
+            streaming: false,
+            media: [{ kind: 'audio', label: '音频' }],
+          },
+        }),
+        collect: async () => new Uint8Array(wavBytes),
+        close: () => {},
+      }),
+    });
+
+    try {
+      await desk.connect(tmpRoot, {
+        name: '音频成品测试',
+        groupsDir: '',
+        tasksDir: 'tasks',
+        resultsDir: 'results',
+        downloadsDir: 'downloads',
+      });
+      await desk.setPool(tmpRoot, { members: ['acc-1'], parallel: 1 });
+
+      // Reject aspect_ratio on audio deliverables
+      const badAudioDraft = path.join(tmpRoot, 'bad_audio.json');
+      await fs.writeFile(
+        badAudioDraft,
+        JSON.stringify({
+          id: 'VO_Bad',
+          version: 1,
+          agent: 'Antigravity',
+          title: '错误画幅音频',
+          prompt: '录制干声',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'VO_Bad.wav',
+          aspect_ratio: '9:16',
+          references: [],
+        }),
+      );
+      const badRes = await new Promise<{ code: number; result: Record<string, unknown> }>((resolve, reject) => {
+        execFile(process.execPath, [cli, 'task', 'submit', badAudioDraft, '--root', tmpRoot], (err, stdout, stderr) => {
+          if (!stdout) return reject(new Error(stderr || String(err)));
+          resolve({ code: Number(err?.code ?? 0), result: JSON.parse(stdout) });
+        });
+      });
+      expect(badRes.code).toBe(1);
+      expect(String(badRes.result.error)).toContain('画幅');
+
+      // Valid native .wav audio task with duration succeeds end-to-end
+      const audioDraft = path.join(tmpRoot, 'audio.json');
+      await fs.writeFile(
+        audioDraft,
+        JSON.stringify({
+          id: 'VO_Wav',
+          version: 1,
+          agent: 'Antigravity',
+          title: '纯干声 WAV',
+          prompt: '输出 48kHz 纯干声 WAV',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'VO_Wav.wav',
+          duration: 12,
+          references: [],
+        }),
+      );
+      const submitPromise = new Promise<{ code: number; result: Record<string, unknown> }>((resolve, reject) => {
+        execFile(process.execPath, [cli, 'task', 'submit', audioDraft, '--root', tmpRoot, '--wait', '--timeout', '10'], (err, stdout, stderr) => {
+          if (!stdout) return reject(new Error(stderr || String(err)));
+          resolve({ code: Number(err?.code ?? 0), result: JSON.parse(stdout) });
+        });
+      });
+
+      await new Promise((r) => setTimeout(r, 150));
+      for (let i = 0; i < 8; i++) {
+        await desk.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const res = await submitPromise;
+      expect(res.code).toBe(4);
+      expect(res.result.state).toBe('review');
+      expect(String(res.result.file)).toContain('VO_Wav.wav');
+      const saved = await fs.readFile(String(res.result.file));
+      expect(saved).toEqual(wavBytes);
     } finally {
       desk.dispose();
       db.close();
