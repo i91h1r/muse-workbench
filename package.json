@@ -1,6 +1,6 @@
 {
   "name": "muse-workbench",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "license": "MIT",
   "author": "i91h1r",
   "description": "macOS Apple Silicon multi-account desktop workbench for muse.ai with isolated mihomo per-node routing, headless protocol production, multi-CLI agent orchestration, and unified local asset library",
