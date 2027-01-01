@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowUpRight, Check, Film, Image as ImageIcon, MessageCircle, Music, ShieldAlert, X } from 'lucide-react';
 import { limitLabels, type ProjectTask } from '../../../shared/collaboration';
+import { joinProjectPath, ProjectFileChip } from './ProjectMediaPreview';
 
 export function dialogueBadge(task: ProjectTask) {
   if (task.status === 'delivered') return;
@@ -10,11 +11,13 @@ export function dialogueBadge(task: ProjectTask) {
   if (task.muse?.state === 'awaiting_decision') return '待决策';
 }
 
-export function DialoguePanel({ task, open, stop, onDecideApproval }: {
+export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onPreviewFile }: {
   task: ProjectTask;
   open?: () => void;
   stop: () => void;
   onDecideApproval?: (decision: 'allow_once' | 'deny', approvalId?: string) => Promise<void>;
+  baseDir?: string;
+  onPreviewFile?: (path: string) => void;
 }) {
   const { muse, sync } = task;
   const replies = muse?.replies ?? [];
@@ -141,7 +144,16 @@ export function DialoguePanel({ task, open, stop, onDecideApproval }: {
           </span>)}
         </div>}
         {!!item.expires.length && <p className="text-[11.5px] select-text text-[#805613]">过期时间 · {item.expires.join('、')}</p>}
-        {item.file && <p className="select-text break-all">本地文件 · {item.file}</p>}
+        {item.file && (
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-[11.5px] text-[#656988] shrink-0">本地文件</span>
+            <ProjectFileChip
+              path={joinProjectPath(baseDir, item.file)}
+              versionKey={item.at}
+              onPreview={onPreviewFile}
+            />
+          </div>
+        )}
         {!!item.options.length && <div className="space-y-1.5 select-text">
           <div className="text-[11.5px] text-[#6159A2]">
             {latest && (muse?.state === 'awaiting_decision' || muse?.state === 'request_limit') ? '待决策 · 请在 Muse 原页选择' : '当时的选项'}

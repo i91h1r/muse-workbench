@@ -475,6 +475,8 @@ export const AssetLibrary: React.FC<AssetLibraryProps> = ({ assets, accounts, on
                       >
                         {asset.mediaType === 'video' ? (
                           <Film className="w-6 h-6 stroke-[1.7]" />
+                        ) : asset.mediaType === 'audio' ? (
+                          <Music className="w-6 h-6 stroke-[1.7]" />
                         ) : (
                           <ImageIcon className="w-6 h-6 stroke-[1.7]" />
                         )}
@@ -715,6 +717,21 @@ export const AssetLibrary: React.FC<AssetLibraryProps> = ({ assets, accounts, on
                     alt={previewAsset.filename}
                     className="max-h-[65vh] max-w-full object-contain rounded-2xl"
                   />
+                ) : previewAsset.mediaType === 'audio' ? (
+                  <div className="w-full max-w-md rounded-3xl bg-white/10 border border-white/15 p-6 text-white space-y-4 text-center">
+                    <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-br from-[#7465F7] to-[#2BBFA3] flex items-center justify-center shadow-lg">
+                      <Music className="w-7 h-7 text-white" />
+                    </div>
+                    <div className="font-semibold text-[13.5px] truncate" title={previewAsset.filename}>
+                      {previewAsset.filename}
+                    </div>
+                    <audio
+                      src={`muse-media://asset/${encodeURIComponent(previewAsset.id)}`}
+                      controls
+                      autoPlay
+                      className="w-full"
+                    />
+                  </div>
                 ) : (
                   <div className="text-[#a1a1a6]">请使用 Finder 打开此文件</div>
                 )}

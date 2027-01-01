@@ -146,21 +146,21 @@ jobs:
           fi
           git push origin "${{ steps.ver.outputs.tag }}"
 
+      - name: Generate release notes
+        run: |
+          node scripts/generate-release-notes.mjs \
+            --tag "${{ steps.ver.outputs.tag }}" \
+            --repo "${{ github.repository }}" \
+            --output dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: Muse Workbench ${{ steps.ver.outputs.tag }}
-          generate_release_notes: true
-          body: |
-            ### 安装与首次启动（macOS Apple Silicon）
-            本版本使用 ad-hoc 签名（未经过 Apple 公证）。下载拖入「应用程序」后，首次打开若提示「已损坏」或「无法验证开发者」，在终端执行一次即可：
-
-            ```bash
-            xattr -cr "/Applications/Muse Workbench.app"
-            ```
-
-            附件校验值见 `SHA256SUMS.txt`。
+          generate_release_notes: false
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/*.dmg
             dist/*.zip

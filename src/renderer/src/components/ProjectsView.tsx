@@ -1,7 +1,7 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowUpRight, Check, CheckCheck, ChevronDown,
-  Copy, FolderOpen, Inbox, Paperclip, Play, Plus, RefreshCw, Search,
+  Copy, FolderOpen, Inbox, Play, Plus, RefreshCw, Search,
   MessagesSquare, Send, Sparkles, Terminal, Users, X,
 } from 'lucide-react';
 import {
@@ -17,6 +17,15 @@ import { DialoguePanel, dialogueBadge } from './DialoguePanel';
 import { FrameDeck } from './FrameDeck';
 import { MagneticButton } from './MagneticButton';
 import { ProjectConfigView } from './ProjectConfigView';
+import {
+  detectPreviewMediaKind,
+  fileBaseName,
+  joinProjectPath,
+  ProjectFileChip,
+  ProjectMediaCard,
+  ProjectMediaLightbox,
+  type ProjectPreviewItem,
+} from './ProjectMediaPreview';
 import { DeliverySheet, groupPath, projectError, SetupSheet } from './ProjectSheets';
 import './projects.css';
 
@@ -92,15 +101,8 @@ function cliGuide(project: ProjectView, group: string, cli?: string, hasGlobalCm
   ].join('\n');
 }
 
-function FileLink({ path, missing }: { path: string; missing?: boolean }) {
-  return (
-    <button type="button" className="project-file" title={path} disabled={missing}
-      onClick={() => void window.museApi.revealAssetInFinder(path)}>
-      {missing ? <AlertTriangle size={13} /> : <Paperclip size={13} />}
-      <span className="truncate">{path.split('/').pop()}</span>
-      {missing ? '已移动或缺失' : <ArrowUpRight size={12} />}
-    </button>
-  );
+function resolveTaskFilePath(dir: string, file: string) {
+  return joinProjectPath(dir, file);
 }
 
 type AccountProps = Pick<WorkbenchBootstrapState, 'accounts' | 'museTaskStates' | 'museQuotas' | 'globalAccountPool'> & {
@@ -133,6 +135,7 @@ export function ProjectsView({
   const [delivery, setDelivery] = useState<ProjectTask | null>(null);
   const [dialogue, setDialogue] = useState<ProjectTask | null>(null);
   const [review, setReview] = useState<ProjectTask | null>(null);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>('all');
   const [agent, setAgent] = useState('');
   const [group, setGroup] = useState('');
@@ -169,6 +172,47 @@ export function ProjectsView({
   const specs = task && [task.duration && task.duration + ' 秒', task.aspect_ratio, task.resolution].filter(Boolean).join(' · ');
   const labels = specs && referenceLabels(task.references);
   const fullPrompt = task && generationPrompt(task);
+  const previewItems = useMemo<ProjectPreviewItem[]>(() => {
+    if (!project || !task) return [];
+    const dir = groupPath(project, task);
+    const items: ProjectPreviewItem[] = [];
+    const seen = new Set<string>();
+    const pushItem = (rawPath: string, badge: string, versionKey?: string | number) => {
+      const fullPath = resolveTaskFilePath(dir, rawPath);
+      if (seen.has(fullPath)) return;
+      const kind = detectPreviewMediaKind(fullPath);
+      if (!kind) return;
+      seen.add(fullPath);
+      items.push({
+        path: fullPath,
+        name: fileBaseName(fullPath),
+        kind,
+        badge,
+        versionKey,
+      });
+    };
+    if (task.status === 'delivered' && task.file && !task.fileMissing) {
+      pushItem(task.file, '已交回成品', task.updatedAt);
+    }
+    if (task.candidate) {
+      pushItem(task.candidate, '待确认成品', task.updatedAt);
+    }
+    task.references.forEach((file, i) => {
+      if (task.missing.includes(file)) return;
+      const label = labels?.[i];
+      pushItem(file, label ? `参考文件 · ${label}` : '参考文件', task.updatedAt);
+    });
+    for (const reply of task.muse?.replies ?? []) {
+      if (reply.file) {
+        pushItem(reply.file, '对话本地文件', reply.at);
+      }
+    }
+    return items;
+  }, [project, task, labels]);
+
+  useEffect(() => {
+    setPreviewPath(null);
+  }, [project?.root, task?.key]);
   const linkedTab =
     task &&
     !task.sync?.stopped &&
@@ -869,13 +913,19 @@ export function ProjectsView({
                       />
 
                       {task.status === 'delivered' && (
-                        <div className="project-receipt rounded-[18px] bg-[#DEF6F0] text-[#0E735F] p-3.5 space-y-2">
+                        <div className="project-receipt rounded-[18px] bg-[#DEF6F0] text-[#0E735F] p-3.5 space-y-2.5">
                           <h3 className="font-bold flex items-center gap-1.5">
                             <Check size={15} />
                             已写入回执
                           </h3>
                           {task.file && (
-                            <FileLink path={groupPath(project, task) + '/' + task.file} missing={task.fileMissing} />
+                            <ProjectMediaCard
+                              path={resolveTaskFilePath(groupPath(project, task), task.file)}
+                              missing={task.fileMissing}
+                              versionKey={task.updatedAt}
+                              onPreview={(p) => setPreviewPath(p)}
+                              onCopyPath={(p) => void copy(p, '已复制文件路径')}
+                            />
                           )}
                           {task.note && <p className="whitespace-pre-wrap break-words select-text">{task.note}</p>}
                         </div>
@@ -884,6 +934,8 @@ export function ProjectsView({
                       {((task.sync && !task.pool) || task.muse) && (
                         <DialoguePanel
                           task={task}
+                          baseDir={groupPath(project, task)}
+                          onPreviewFile={(p) => setPreviewPath(p)}
                           open={
                             linkedTab
                               ? () => void onOpen(linkedTab).catch(fail)
@@ -963,9 +1015,11 @@ export function ProjectsView({
                             {task.references.map((file, i) => (
                               <span key={i} className="inline-flex items-center gap-1 min-w-0">
                                 {labels && <span className="text-[#6255BF] text-[11.5px] shrink-0">{labels[i]}</span>}
-                                <FileLink
-                                  path={groupPath(project, task) + '/' + file}
+                                <ProjectFileChip
+                                  path={resolveTaskFilePath(groupPath(project, task), file)}
                                   missing={task.missing.includes(file)}
+                                  versionKey={task.updatedAt}
+                                  onPreview={(p) => setPreviewPath(p)}
                                 />
                               </span>
                             ))}
@@ -977,12 +1031,17 @@ export function ProjectsView({
                         !task.workflow &&
                         !stats.successor(task) &&
                         task.output && (
-                          <div className="flex items-center gap-2">
+                          <div className="space-y-2">
                             <h3 className="shrink-0 text-[11.5px] font-bold text-[#656988]">
                               {task.candidate ? '待确认成品' : '等待成品'}
                             </h3>
                             {task.candidate ? (
-                              <FileLink path={groupPath(project, task) + '/' + task.candidate} />
+                              <ProjectMediaCard
+                                path={resolveTaskFilePath(groupPath(project, task), task.candidate)}
+                                versionKey={task.updatedAt}
+                                onPreview={(p) => setPreviewPath(p)}
+                                onCopyPath={(p) => void copy(p, '已复制文件路径')}
+                              />
                             ) : (
                               <span className="select-text break-all">
                                 {project.config.downloadsDir}/{task.output}
@@ -1123,6 +1182,15 @@ export function ProjectsView({
       )}
       {dialogue && project && (
         <DialogueSheet task={dialogue} targets={targets} root={project.root} run={run} onClose={() => setDialogue(null)} />
+      )}
+      {previewPath && previewItems.length > 0 && (
+        <ProjectMediaLightbox
+          items={previewItems}
+          activePath={previewPath}
+          onSelect={(p) => setPreviewPath(p)}
+          onClose={() => setPreviewPath(null)}
+          onCopyPath={(p) => void copy(p, '已复制文件路径')}
+        />
       )}
     </div>
   );

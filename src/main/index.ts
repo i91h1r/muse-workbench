@@ -157,7 +157,8 @@ if (!gotSingleLock) {
       userDataDir,
       repos.listAccounts().map((a) => a.id),
     );
-    registerMediaProtocol(repos);
+    let projectsRef: ReturnType<typeof registerProjectDesk> | null = null;
+    registerMediaProtocol(repos, () => projectsRef?.desk.projectRoots() ?? []);
 
     const mihomo = new MihomoManager();
     const pathResolver = new ArchivePathResolver();
@@ -252,7 +253,6 @@ if (!gotSingleLock) {
     let isQuitting = false;
     let quotaManagerRef: MuseQuotaManager | null = null;
     let autoLoginManagerRef: MuseAutoLoginManager | null = null;
-    let projectsRef: ReturnType<typeof registerProjectDesk> | null = null;
     let broadcastStateRef: (() => void) | null = null;
     const seenQuotaByTab = new Map<string, { accountId: string; sig: string }>();
     const pendingLoginEmails = new Map<string, { email: string; at: number }>();
