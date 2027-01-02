@@ -53,19 +53,20 @@ const HUMAN_CHECKPOINT_RE =
   /confirm you.?re human|确认你是真人|請確認你是真人|请确认你是|captcha|turnstile|recaptcha|hcaptcha|add (?:a )?(?:payment )?card|绑卡|綁卡|自拍|人脸验证|人臉驗證|recover your account|恢复账户|恢復帳戶|account (?:is )?(?:suspended|disabled|locked)|账号已被?(?:停用|封禁|锁定)/i;
 const CHECKPOINT_RE =
   /checkpoints?\b|confirm you.?re human|确认你是真人|請確認你是真人|请确认你是|captcha|add (?:a )?(?:payment )?card|绑卡|綁卡|自拍|人脸验证|人臉驗證|recover your account|恢复账户|恢復帳戶/i;
-const CONTINUE_RE = /^(继续|繼續|Continue|下一步|Next)$/i;
+const CONTINUE_RE =
+  /^(继续|繼續|Continue|下一步|Next|次へ|続行|다음|계속|Weiter|Continuer|Suivant|Continuar|Siguiente|Avançar|Continua|Avanti|Продолжить|Далее)$/i;
 const PASSWORD_SUBMIT_RE =
-  /^(继续|繼續|Continue|下一步|Next|登录|登入|Log in|Sign in|确认|確認|Confirm|提交|Submit|ログイン|로그인)$/i;
+  /^(继续|繼續|Continue|下一步|Next|登录|登入|Log in|Sign in|确认|確認|Confirm|提交|Submit|次へ|続行|ログイン|다음|계속|로그인|Weiter|Anmelden|Continuer|Se connecter|Continuar|Iniciar sesión|Entrar|Accedi|Продолжить|Войти)$/i;
 const SUBMIT_RE =
-  /^(下一步|Next|继续|繼續|Continue|确认|確認|Confirm|提交|Submit|验证|驗證|Verify|登录|登入|Log in|Sign in)$/i;
+  /^(下一步|Next|继续|繼續|Continue|确认|確認|Confirm|提交|Submit|验证|驗證|Verify|登录|登入|Log in|Sign in|次へ|続行|確認|送信|ログイン|다음|계속|확인|로그인|Weiter|Bestätigen|Continuer|Confirmer|Continuar|Confirmar|Continua|Conferma|Продолжить|Подтвердить)$/i;
 const POST_AUTH_CONTINUE_RE =
-  /^(信任此设备|信任此裝置|信任设备|保存浏览器|保存瀏覽器|记住浏览器|記住瀏覽器|始终信任|继续|繼續|完成|确定|確定|Trust this device|Trust device|Save browser|Save|Remember browser|Continue|Done|Confirm|続行|このデバイスを信頼|保存|계속|이 기기 신뢰)$/i;
+  /^(信任此设备|信任此裝置|信任设备|保存浏览器|保存瀏覽器|记住浏览器|記住瀏覽器|始终信任|继续|繼續|完成|确定|確定|下一步|跳过|跳過|暂不|暫不|Trust this device|Trust device|Save browser|Save|Remember browser|Continue|Next|Done|Confirm|Skip|Not now|続行|次へ|このデバイスを信頼|保存|スキップ|계속|다음|이 기기 신뢰|건너뛰기)$/i;
 const SWITCH_TO_EMAIL_CODE_RE =
-  /(用邮箱验证码登录|通过邮箱验证码|邮箱验证码|發送驗證碼|发送验证码|log in with (?:a )?code|email me a code|get a code by email|use email code|send code to email|メールでコードを受け取る|이메일로 코드 받기)/i;
+  /(用邮箱验证码登录|通过邮箱验证码|改为使用安全码|改用验证码|邮箱验证码|發送驗證碼|发送验证码|log in with (?:a )?code|use (?:a )?(?:security )?code|email me a code|get a code by email|use email code|send code to email|メールでコードを受け取る|이메일로 코드 받기)/i;
 const SWITCH_TO_PASSWORD_RE =
-  /(使用密码登录|使用密碼登入|改用密码登录|用密码登录|密码登录|密碼登入|use password|log in with password|sign in with password|enter password|try another way|尝试其他方式|嘗試其他方式|パスワードでログイン|비밀번호로 로그인)/i;
+  /(改为使用密码|改為使用密碼|改用密码|改用密碼|使用密码|使用密碼|用密码登录|用密碼登入|密码登录|密碼登入|use password(?:\s+instead)?|log in with password|sign in with password|enter password|代わりにパスワード|パスワードを使用|パスワードでログイン|대신 비밀번호|비밀번호 사용|비밀번호로 로그인|passwort verwenden|mot de passe|usar contraseña|usar senha|usa.*password|использовать пароль)/i;
 const CHOOSE_TOTP_METHOD_RE =
-  /(身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|authenticator(?:\s+app)?|authentication\s+app|認証アプリ|인증\s*앱)/i;
+  /(身份验证应用|身份驗證應用|身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|认证应用|認證應用|authenticator(?:\s+app)?|authentication\s+app|認証アプリ|인증\s*앱|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
 const PASSWORD_REJECTED_RE =
   /(?:密码|密碼|password|パスワード|비밀번호).{0,32}(?:不正确|不正確|错误|錯誤|无效|無效|有误|有誤|incorrect|invalid|wrong|doesn.?t match|didn.?t match|正しくありません|올바르지|틀렸)|(?:incorrect|wrong)\s+(?:email\s+or\s+)?password|couldn.?t verify your (?:password|credentials)/i;
 const CODE_REJECTED_RE =
@@ -141,10 +142,16 @@ function clickInteractiveTextScript(labels: RegExp): string {
       const r = el.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
     };
-    const b = [...document.querySelectorAll('button,[role="button"],a,label,[role="radio"]')].find(
-      (el) => isVis(el) && re.test((el.textContent || el.getAttribute('aria-label') || '').trim()),
-    );
-    if (b) { b.click(); return true; }
+    const matches = [...document.querySelectorAll('button,[role="button"],a,[role="link"],label,[role="radio"],input[type="submit"],input[type="button"]')]
+      .filter(isVis)
+      .map((el) => ({
+        el,
+        text: (el.textContent || el.value || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' '),
+      }))
+      .filter((item) => item.text.length > 0 && item.text.length <= 80 && re.test(item.text))
+      .sort((a, b) => a.text.length - b.text.length);
+    const hit = matches[0];
+    if (hit) { hit.el.click(); return true; }
     return false;
   })()`;
 }
@@ -880,23 +887,19 @@ async function readInboxBaseline(
   url: string,
   email: string,
   signal: AbortSignal,
-  maxAttemptsOverride?: number,
 ): Promise<InboxOtpSnapshot | null> {
   const codes: string[] = [];
   const entries: InboxOtpEntry[] = [];
   const seenMarkers = new Set<string>();
   const targetReads =
-    maxAttemptsOverride !== undefined
+    isTempMailPlusUrl(url) ||
+    Boolean(extractAcalmsToken(url)) ||
+    isYich9CodeUrl(url) ||
+    isXmmailApiUrl(url)
       ? 1
-      : isTempMailPlusUrl(url) ||
-          Boolean(extractAcalmsToken(url)) ||
-          isYich9CodeUrl(url) ||
-          isXmmailApiUrl(url)
-        ? 1
-        : 2;
-  const maxAttempts = maxAttemptsOverride ?? 3;
+      : 2;
   let ok = 0;
-  for (let attempt = 0; attempt < maxAttempts && ok < targetReads; attempt++) {
+  for (let attempt = 0; attempt < 3 && ok < targetReads; attempt++) {
     try {
       const snap = await inbox.readSnapshot(url, signal, email);
       for (const c of snap.codes) {
@@ -984,6 +987,7 @@ export async function driveEmailOtpWindow(
     }
 
     let before: InboxOtpSnapshot | null = null;
+    const preferPasswordTotp = Boolean(params.password && params.totpSecret);
     let passwordSubmitted = false;
     let emailOtpSubmitted = false;
     let totpAttempts = 0;
@@ -994,18 +998,11 @@ export async function driveEmailOtpWindow(
     let postAuthContinueClicks = 0;
 
     if (initialDom.hasEmail) {
-      if (inbox && params.inboxUrl) {
-        const baselineBestEffort = Boolean(params.password && params.totpSecret);
+      // 密码+2FA 账号直接走密码登录，不预先读取收件箱基线，避免卡在收件箱或误走邮箱接码
+      if (inbox && params.inboxUrl && !preferPasswordTotp) {
         onPhase?.('reading-baseline');
-        before = await readInboxBaseline(
-          inbox,
-          params.inboxUrl,
-          params.email,
-          signal,
-          baselineBestEffort ? 1 : undefined,
-        );
-        // 仅在纯邮箱接码模式下把收件箱不可达视为硬错误；密码+2FA 账号不因备用收件箱失败而中断
-        if (!before && !baselineBestEffort) {
+        before = await readInboxBaseline(inbox, params.inboxUrl, params.email, signal);
+        if (!before) {
           return { ok: false, reason: 'inbox-unreachable' };
         }
       }
@@ -1186,6 +1183,20 @@ export async function driveEmailOtpWindow(
 
       // 分支 B：6 位验证码步骤（自动识别 2FA 验证器 TOTP 或邮箱验证码）
       if (dom.hasCode) {
+        // 若当前是密码+2FA 账号（或未提供收件箱）且尚未输过密码，只要页面提供「改为使用密码 / Use password instead」，
+        // 无论页面文案是什么语言，先无条件切到密码登录页，绝不误把 2FA 码填进邮箱安全码框或去轮询收件箱
+        if (
+          params.password &&
+          !passwordSubmitted &&
+          !triedSwitchToPassword &&
+          (preferPasswordTotp || !params.inboxUrl || !inbox) &&
+          (await evalJs<boolean>(win, clickInteractiveTextScript(SWITCH_TO_PASSWORD_RE)))
+        ) {
+          triedSwitchToPassword = true;
+          await sleep(1_200, signal);
+          continue;
+        }
+
         const stepKind = classifyVerificationStep(`${dom.url}\n${dom.bodyText}`, {
           hasTotpSecret: Boolean(params.totpSecret),
           hasInboxUrl: Boolean(params.inboxUrl),
@@ -1251,17 +1262,20 @@ export async function driveEmailOtpWindow(
         }
 
         // stepKind === 'email'
+        // 当导入了「邮箱 + 密码 + 2FA」（或仅密码无收件箱）且尚未提交密码时，
+        // 优先点击页面上的「改为使用密码 / Use password instead」切入密码+2FA 链路，绝不卡在收邮件验证码
+        if (
+          params.password &&
+          !passwordSubmitted &&
+          !triedSwitchToPassword &&
+          (preferPasswordTotp || !params.inboxUrl || !inbox) &&
+          (await evalJs<boolean>(win, clickInteractiveTextScript(SWITCH_TO_PASSWORD_RE)))
+        ) {
+          triedSwitchToPassword = true;
+          await sleep(1_200, signal);
+          continue;
+        }
         if (!params.inboxUrl || !inbox) {
-          if (
-            params.password &&
-            !passwordSubmitted &&
-            !triedSwitchToPassword &&
-            (await evalJs<boolean>(win, clickInteractiveTextScript(SWITCH_TO_PASSWORD_RE)))
-          ) {
-            triedSwitchToPassword = true;
-            await sleep(1_500, signal);
-            continue;
-          }
           return { ok: false, reason: 'missing-inbox', canShow: true };
         }
         if (emailOtpSubmitted) {

@@ -240,10 +240,16 @@ describe('museBatchImport parser & OTP extraction helpers', () => {
     expect(res.errors).toEqual([{ line: 11, reason: 'missing-inbox' }]);
   });
 
-  it('parses email + password + 2FA formats (2fa.show, 2fa.live, otpauth, raw Base32) with special-char passwords and TempMail.Plus fallback', () => {
+  it('parses email + password + 2FA formats (2fa.show, 2fa.live, otpauth, raw Base32) with leading/trailing hyphen passwords and no auto-inbox hijack', () => {
     // 严格使用合成测试凭据与 RFC 公开测试密钥
     const input = [
-      'demo01@merepost.com-----Fake$Pass=2027^Test#9----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+      // 固定 4 连字符 `----` 分隔，密码本身以 `-` 开头导致拼出 `-----`（5 连字符）
+      'demo01@merepost.com------Fake$Pass=2027^Test----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+      'demo01b@merepost.com-----Fake$Pass=2027^T----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+      // 密码本身以 `-` 结尾导致后方拼出 `-----`
+      'demo01c@merepost.com----Fake$Pass=2027^T-----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+      // 两侧都是 5 连字符（无独立 4 连字符）时按 5 连字符分隔符切分
+      'demo01d@example.com-----PlainPass2027-----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
       'Muse-08 | demo02@gmail.com | Pass,With;Semi--Dash! | https://2fa.live/tok/GEZDGNBVGY3TQOJQ',
       'demo03@example.org----MySecret#99----otpauth://totp/Meta:demo03@example.org?secret=JBSWY3DPEHPK3PXP&issuer=Meta',
       'demo04@example.net | Str0ng!Pass | JBSW Y3DP EHPK 3PXP',
@@ -253,42 +259,63 @@ describe('museBatchImport parser & OTP extraction helpers', () => {
     ].join('\n');
 
     const { items, errors } = parseMuseBatchOtp(input);
-    expect(items).toHaveLength(6);
+    expect(items).toHaveLength(9);
 
-    // 1) merepost.com 自动补全 tempmail.plus 兜底 + 保留复杂符号密码 + 提取本地 2FA 密钥
+    // 1) 4 连字符分隔下，密码以 `--` 或 `-` 开头/结尾均完整保留，且绝不自动挂 tempmail.plus 干扰密码+2FA 登录
     expect(items[0]).toMatchObject({
       email: 'demo01@merepost.com',
-      password: 'Fake$Pass=2027^Test#9',
+      password: '--Fake$Pass=2027^Test',
       totpSecret: 'JBSWY3DPEHPK3PXP',
-      inboxUrl: 'https://tempmail.plus/',
     });
+    expect(items[0]?.inboxUrl).toBeUndefined();
+
+    expect(items[1]).toMatchObject({
+      email: 'demo01b@merepost.com',
+      password: '-Fake$Pass=2027^T',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    expect(items[1]?.inboxUrl).toBeUndefined();
+
+    expect(items[2]).toMatchObject({
+      email: 'demo01c@merepost.com',
+      password: 'Fake$Pass=2027^T-',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    expect(items[2]?.inboxUrl).toBeUndefined();
+
+    expect(items[3]).toMatchObject({
+      email: 'demo01d@example.com',
+      password: 'PlainPass2027',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    expect(items[3]?.inboxUrl).toBeUndefined();
 
     // 2) 非 TempMail 域名无收件箱链接但有密码+2FA：直接通过，并保留行首槽位提示与密码中的逗号/分号/双连字符
-    expect(items[1]).toMatchObject({
+    expect(items[4]).toMatchObject({
       targetHint: 'Muse-08',
       email: 'demo02@gmail.com',
       password: 'Pass,With;Semi--Dash!',
       totpSecret: 'GEZDGNBVGY3TQOJQ',
     });
-    expect(items[1]?.inboxUrl).toBeUndefined();
+    expect(items[4]?.inboxUrl).toBeUndefined();
 
     // 3) otpauth://totp URI
-    expect(items[2]).toMatchObject({
+    expect(items[5]).toMatchObject({
       email: 'demo03@example.org',
       password: 'MySecret#99',
       totpSecret: 'JBSWY3DPEHPK3PXP',
     });
-    expect(items[2]?.inboxUrl).toBeUndefined();
+    expect(items[5]?.inboxUrl).toBeUndefined();
 
     // 4) 带空格分组的原始 Base32 密钥
-    expect(items[3]).toMatchObject({
+    expect(items[6]).toMatchObject({
       email: 'demo04@example.net',
       password: 'Str0ng!Pass',
       totpSecret: 'JBSWY3DPEHPK3PXP',
     });
 
     // 5) 带中文标签且同时提供 2FA 与显式收件箱链接
-    expect(items[4]).toMatchObject({
+    expect(items[7]).toMatchObject({
       email: 'demo05@fexpost.com',
       password: 'Abc$1234',
       totpSecret: 'GEZDGNBVGY3TQOJQ',
@@ -296,14 +323,14 @@ describe('museBatchImport parser & OTP extraction helpers', () => {
     });
 
     // 6) 2FA 链接在密码前也正常识别
-    expect(items[5]).toMatchObject({
+    expect(items[8]).toMatchObject({
       email: 'demo06@example.com',
       password: 'PassAfter2fa!1',
       totpSecret: 'JBSWY3DPEHPK3PXP',
     });
 
     // 7) 既无收件箱又缺密码的残缺 2FA 行被拒绝
-    expect(errors).toEqual([{ line: 7, reason: 'missing-inbox' }]);
+    expect(errors).toEqual([{ line: 10, reason: 'missing-inbox' }]);
 
     expect(inferDefaultInboxUrlForEmail('a@merepost.com')).toBe('https://tempmail.plus/');
     expect(inferDefaultInboxUrlForEmail('a@gmail.com')).toBeUndefined();
@@ -350,6 +377,18 @@ describe('museBatchImport parser & OTP extraction helpers', () => {
         passwordSubmitted: true,
       }),
     ).toBe('totp');
+    expect(
+      classifyVerificationStep(
+        '前往你的身份验证应用\n通过你设置的双重验证应用（例如 Duo Mobile 或 Google 身份验证器）为这个账户输入 6 位数验证码。',
+        { hasTotpSecret: true, hasInboxUrl: false, passwordSubmitted: true },
+      ),
+    ).toBe('totp');
+    expect(
+      classifyVerificationStep(
+        '输入安全码并登录\n如需登录，请输入我们发送到demo01@merepost.com的安全码。重发安全码\n下一步\n改为使用密码',
+        { hasTotpSecret: true, hasInboxUrl: false, passwordSubmitted: false },
+      ),
+    ).toBe('email');
     expect(
       classifyVerificationStep('認証アプリで生成された 6 桁のコードを入力してください', {
         hasTotpSecret: true,

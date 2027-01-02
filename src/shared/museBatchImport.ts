@@ -100,6 +100,7 @@ const EMAIL_RE = /^[^\s@|]+@[^\s@|]+\.[^\s@|]+$/;
 const URL_TOKEN_RE = /(?:https?|otpauth):\/\/(?:(?!-{3,})[^\s|,，;；【】（）「」<>])+/gi;
 const STRUCTURED_DELIM_TEST_RE = /\||-{3,}|\t/;
 const STRUCTURED_SPLIT_RE = /\s*(?:\||-{3,}|\t)\s*/;
+const EXACT_FOUR_DASH_RE = /(?<!-)----(?!-)/;
 const SEP_SPLIT_RE = /\s*(?:\||-{2,}|\t|,|，|；|;)\s*|\s+/;
 const EMAIL_LABEL_PREFIX_RE = /^(?:账号|帳號|邮箱|郵箱|卡密|account|email|mail|user(?:name)?)\s*[:：=]\s*/i;
 const PASSWORD_LABEL_PREFIX_RE = /^(?:密码|密碼|口令|password|pass|pwd)\s*[:：=]\s*/i;
@@ -333,12 +334,26 @@ export function parseMuseBatchOtp(text: string): {
     }
 
     const useStructuredSplit = STRUCTURED_DELIM_TEST_RE.test(maskedLine);
-    const columns = (useStructuredSplit
-      ? maskedLine.split(STRUCTURED_SPLIT_RE)
-      : maskedLine.split(SEP_SPLIT_RE)
-    )
-      .map((s) => s.trim())
-      .filter(Boolean);
+    let columns: string[];
+    if (useStructuredSplit && !/[|\t]/.test(maskedLine) && EXACT_FOUR_DASH_RE.test(maskedLine)) {
+      // 许多成品号以固定 4 连字符 `----` 分隔，若随机密码首位或末位本身就是 `-`，
+      // 拼接后会形成 `-----`（5 连字符）；必须精确按 4 连字符切分，保留密码首尾的 `-`！
+      const splitMarked = maskedLine
+        .replace(/\s*----(?=\s*(?:__MUSE_URL_\d+__|[A-Z2-7]{16,128}=*(?:\s|$)))/g, '\x1f')
+        .replace(/(@[A-Za-z0-9.-]*[A-Za-z0-9])----\s*/g, '$1\x1f')
+        .replace(/\s*----\s*/g, '\x1f');
+      columns = splitMarked
+        .split('\x1f')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else {
+      columns = (useStructuredSplit
+        ? maskedLine.split(STRUCTURED_SPLIT_RE)
+        : maskedLine.split(SEP_SPLIT_RE)
+      )
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
 
     const urlPlaceholderRe = /__MUSE_URL_(\d+)__/g;
     let emailIdx = -1;
@@ -436,13 +451,10 @@ export function parseMuseBatchOtp(text: string): {
         return;
       }
       validatedInboxUrl = parsed.toString();
-    } else if (totpSecret) {
-      // 带有 2FA 且属于 TempMail.Plus 域名时（如 merepost.com / mailto.plus / fexpost.com），
-      // 自动补全默认接码地址作为兜底，万一 Meta 额外要求邮箱验证码也能无感通过
-      validatedInboxUrl = inferDefaultInboxUrlForEmail(email);
     }
 
     // 必须具备「收件箱接码链接」或「密码 + 2FA 密钥」之一，避免只有邮箱/只有密码的残缺行误入
+    // 注意：邮箱 + 密码 + 2FA 行绝不自动补挂 tempmail.plus，确保直接走密码 + 2FA 流程而不是误去轮询收件箱
     if (!validatedInboxUrl && !(password && totpSecret)) {
       errors.push({ line, reason: 'missing-inbox' });
       return;
@@ -488,11 +500,11 @@ export function parseMuseBatchOtp(text: string): {
 }
 
 const TOTP_STEP_RE =
-  /(?:身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|双重验证|雙重驗證|两步验证|兩步驗證|双因素|雙因素|authenticator(?:\s+app)?|authentication\s+app|two[- ]factor|2[- ]factor|two[- ]step|two_step_verification|2fa\b|totp\b|security\s+app|code\s+generator|login\s+code\s+from\s+(?:your|the)|認証アプリ|二段階認証|二要素認証|인증\s*앱|2단계\s*인증|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
+  /(?:身份验证应用|身份驗證應用|身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|认证应用|認證應用|双重验证|雙重驗證|两步验证|兩步驗證|双因素|雙因素|authenticator(?:\s+app)?|authentication\s+app|two[- ]factor|2[- ]factor|two[- ]step|two_step_verification|2fa\b|totp\b|security\s+app|code\s+generator|login\s+code\s+from\s+(?:your|the)|認証アプリ|二段階認証|二要素認証|인증\s*앱|2단계\s*인증|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
 const TOTP_STRONG_RE =
-  /(?:身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|authenticator|authentication\s+app|two_step_verification|code\s+generator|認証アプリ|인증\s*앱|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
+  /(?:身份验证应用|身份驗證應用|身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|认证应用|認證應用|authenticator|authentication\s+app|two_step_verification|code\s+generator|認証アプリ|인증\s*앱|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
 const EMAIL_STEP_RE =
-  /(?:(?:发送|發送|已发送|已發送|查看|检查|檢查).{0,24}(?:邮箱|郵箱|电子邮件|電子郵件)|(?:邮箱|郵箱).{0,16}(?:验证码|驗證碼|安全码|安全碼|代码|代碼)|check\s+your\s+email|sent\s+(?:a\s+code\s+)?to\s+[^\s@]+@|email\s+(?:verification\s+)?code|enter\s+the\s+code\s+we\s+sent\s+to\s+your\s+email|メール(?:に送信|を確認)|이메일(?:로\s*전송|을\s*확인)|e-?mail.{0,24}(?:code|gesendet|envoy[ée]|enviado|inviato)|код.{0,20}почт)/i;
+  /(?:(?:发送|發送|已发送|已發送|查看|检查|檢查).{0,24}(?:邮箱|郵箱|电子邮件|電子郵件)|(?:发送|發送|已发送|已發送).{0,16}[^\s@]+@[^\s@]+|[^\s@]+@[^\s@]+.{0,12}(?:安全码|安全碼|验证码|驗證碼|代码|代碼|に送信|로\s*전송)|(?:邮箱|郵箱).{0,16}(?:验证码|驗證碼|安全码|安全碼|代码|代碼)|(?:改为使用密码|改為使用密碼|use\s+password(?:\s+instead)?|代わりにパスワード|대신\s*비밀번호)|check\s+your\s+email|sent\s+(?:a\s+code\s+)?to\s+[^\s@]+@|email\s+(?:verification\s+)?code|enter\s+the\s+code\s+we\s+sent\s+to\s+your\s+email|メール(?:に送信|を確認)|이메일(?:로\s*전송|을\s*확인)|e-?mail.{0,24}(?:code|gesendet|envoy[ée]|enviado|inviato)|код.{0,20}почт)/i;
 
 /**
  * 判断当前 6 位验证码页面要求的是「2FA 验证器动态码」还是「邮箱验证码」（支持 11 种常见页面语言）。
