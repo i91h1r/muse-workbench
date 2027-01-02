@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowUpRight, Check, CheckCheck, ChevronDown,
+  AlertTriangle, ArrowUpRight, Check, CheckCheck, ChevronDown, Clock,
   Copy, FolderOpen, Inbox, Play, Plus, RefreshCw, Search,
   MessagesSquare, Send, Sparkles, Terminal, Users, X,
 } from 'lucide-react';
@@ -10,6 +10,7 @@ import {
   type CliWorkerKind, type DeskAction, type DeskState, type DialogueTarget, type ProjectChoice, type ProjectTask, type ProjectView,
 } from '../../../shared/collaboration';
 import type { WorkbenchBootstrapState } from '../../../shared/types';
+import { formatTaskFullTime, formatTaskShortTime } from '../utils/formatTime';
 import { useAutoDismiss } from '../utils/useAutoDismiss';
 import { ElasticTabStrip } from './ElasticTabStrip';
 import { DialogueSheet } from './DialogueSheet';
@@ -741,12 +742,23 @@ export function ProjectsView({
                           <TaskBadge task={t} newer={stats.successor(t)} />
                         </span>
                         <strong className="truncate text-[14px]">{t.title}</strong>
-                        <span className="flex gap-1.5 items-center text-[11.5px] text-[#696E89] max-w-full">
-                          <span className="truncate">
-                            {[t.agent, t.group, accountOf(t)].filter(Boolean).join(' · ')}
+                        <span className="flex gap-2 items-center justify-between text-[11.5px] text-[#696E89] w-full">
+                          <span className="flex gap-1.5 items-center min-w-0">
+                            <span className="truncate">
+                              {[t.agent, t.group, accountOf(t)].filter(Boolean).join(' · ')}
+                            </span>
+                            {(!!t.missing.length || t.fileMissing) && (
+                              <AlertTriangle size={12} color="#BC730E" className="shrink-0" />
+                            )}
                           </span>
-                          {(!!t.missing.length || t.fileMissing) && (
-                            <AlertTriangle size={12} color="#BC730E" />
+                          {t.updatedAt && (
+                            <time
+                              dateTime={t.updatedAt}
+                              title={`更新时间：${formatTaskFullTime(t.updatedAt)}`}
+                              className="shrink-0 text-[10.5px] font-semibold text-[#858BA6] tabular-nums"
+                            >
+                              {formatTaskShortTime(t.updatedAt)}
+                            </time>
                           )}
                         </span>
                       </button>
@@ -756,13 +768,23 @@ export function ProjectsView({
                   <section key={task.key} className="project-panel project-sheet min-h-0 flex flex-col">
                     <div className="project-body overflow-auto flex-1 min-h-0 px-5 pt-5 pb-4 space-y-4">
                       <div>
-                        <div className="flex gap-2 items-center text-[11.5px] font-semibold text-[#6C7290]">
+                        <div className="flex gap-2 items-center text-[11.5px] font-semibold text-[#6C7290] flex-wrap">
                           <TaskBadge task={task} newer={stats.successor(task)} />
                           <span className="truncate">
                             {[task.id + ' v' + task.version, task.agent, accountOf(task), task.group]
                               .filter(Boolean)
                               .join(' · ')}
                           </span>
+                          {task.updatedAt && (
+                            <time
+                              dateTime={task.updatedAt}
+                              title={`最后更新：${formatTaskFullTime(task.updatedAt)}`}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#8086A2] tabular-nums shrink-0"
+                            >
+                              <Clock size={11} className="shrink-0 opacity-80" />
+                              {formatTaskFullTime(task.updatedAt)}
+                            </time>
+                          )}
                           {task.pool === 'accounts' &&
                             task.submission?.state === 'sent' &&
                             (task.sync?.revealable || matchedPoolAccount) && (
@@ -843,6 +865,15 @@ export function ProjectsView({
                             accountOf(task);
                           return (
                             <p key={i} className="mt-1.5 break-words text-[11.5px] text-[#845208]">
+                              {attempt.at && (
+                                <time
+                                  dateTime={attempt.at}
+                                  title={formatTaskFullTime(attempt.at)}
+                                  className="mr-1.5 text-[10.5px] opacity-80 tabular-nums"
+                                >
+                                  {formatTaskShortTime(attempt.at)}
+                                </time>
+                              )}
                               {attempt.account}
                               {next !== attempt.account && ' → ' + next} · {attempt.reason}
                             </p>
@@ -1078,12 +1109,12 @@ export function ProjectsView({
                         </button>
                       ) : task.status === 'delivered' ? (
                         <>
-                          <span className="text-[11.5px] inline-flex items-center gap-1.5">
+                          <span className="text-[11.5px] inline-flex items-center gap-1.5 tabular-nums">
                             <CheckCheck size={15} />
                             {task.workflow?.phase === 'archived' && !task.fileChanged && !task.fileMissing
                               ? '已归档'
                               : '已交回'}{' '}
-                            · {new Date(task.updatedAt).toLocaleString('zh-CN')}
+                            · {formatTaskFullTime(task.updatedAt)}
                           </span>
                           {(task.workflow?.phase !== 'archived' || task.fileChanged || task.fileMissing) &&
                             task.workflow?.owner !== 'agent' && (

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowUpRight, Check, Film, Image as ImageIcon, MessageCircle, Music, ShieldAlert, X } from 'lucide-react';
 import { limitLabels, type ProjectTask } from '../../../shared/collaboration';
+import { formatTaskFullTime } from '../utils/formatTime';
 import { joinProjectPath, ProjectFileChip } from './ProjectMediaPreview';
 
 export function dialogueBadge(task: ProjectTask) {
@@ -69,15 +70,25 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
       {approval && (
         <div className="dialogue-approval space-y-2" role="status">
           <div className="space-y-1">
-            <strong className="flex items-center gap-1.5">
-              <ShieldAlert size={15} />
-              {linked ? '待你授权' : '曾请求授权'} · {approval.title || '创建公开链接'}
-              {pendingCount > 1 && (
-                <span className="ml-1 rounded-full bg-[#885011]/12 px-1.5 py-0.5 text-[10.5px] font-bold">
-                  共 {pendingCount} 项
-                </span>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <strong className="flex items-center gap-1.5">
+                <ShieldAlert size={15} />
+                {linked ? '待你授权' : '曾请求授权'} · {approval.title || '创建公开链接'}
+                {pendingCount > 1 && (
+                  <span className="ml-1 rounded-full bg-[#885011]/12 px-1.5 py-0.5 text-[10.5px] font-bold">
+                    共 {pendingCount} 项
+                  </span>
+                )}
+              </strong>
+              {(approval.requestedAt || task.updatedAt) && (
+                <time
+                  dateTime={approval.requestedAt || task.updatedAt}
+                  className="text-[11px] font-semibold opacity-75 tabular-nums shrink-0"
+                >
+                  {formatTaskFullTime(approval.requestedAt || task.updatedAt)}
+                </time>
               )}
-            </strong>
+            </div>
             <div className="select-text break-all font-semibold">
               {[approval.file, approval.size, approval.expires].filter(Boolean).join(' · ')}
             </div>
@@ -133,7 +144,7 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
       {item && <div className="dialogue-reply space-y-2" key={item.at}>
         <div className="text-[11px] text-[#656988] flex gap-2">
           <span>{item.source === 'manual' ? '手动补录' : 'Muse 回复'}</span>
-          <time>{new Date(item.at).toLocaleString('zh-CN')}</time>
+          <time dateTime={item.at} className="tabular-nums">{formatTaskFullTime(item.at)}</time>
           {latest && muse?.state === 'answered' && <span>已回复 Muse</span>}
         </div>
         {item.text && <p className="leading-[1.7] whitespace-pre-wrap select-text break-words">{item.text}</p>}

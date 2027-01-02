@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { openAppDatabase } from '../../src/main/storage/database';
 import { ProjectDesk } from '../../src/main/collaboration/projects';
 import { describeTask } from '../../src/shared/taskProgress';
+import { NO_PUBLIC_UPLOAD_GUARD } from '../../src/shared/generation';
 import type { PoolHost, PoolWorker } from '../../src/main/collaboration/pool';
 import type { AgentRequest } from '../../src/main/collaboration/agents';
 import type { ProjectTask } from '../../src/shared/collaboration';
@@ -64,13 +65,15 @@ beforeEach(async()=>{
 });
 afterEach(async()=>{desk.dispose();db.close();await rm(root,{recursive:true,force:true});});
 
+const guardedSent = (accountId: string, prompt: string) => `${accountId}:${NO_PUBLIC_UPLOAD_GUARD}\n${prompt}`;
+
 it('receives a shot with no account and no open tabs, releases each worker and archives',async()=>{
   await enable();
   await scan(2);
   expect(opened).toEqual([]);
   await post();
   const [task]=await scan(10);
-  expect(sent).toEqual(['1:向东，四秒']);
+  expect(sent).toEqual([guardedSent('1','向东，四秒')]);
   expect(closed).toEqual(opened);
   expect(task.submission?.account).toBe('Muse-1');
   expect(describeTask(task).label).toBe('已归档');
@@ -83,7 +86,12 @@ it('rebuilds only after a definite rejection, revises and releases the dependent
   await post();
   await post('A2',{after:'A1',prompt:'下一段'});
   const tasks=await scan(38);
-  expect(sent).toEqual(['1:向东，四秒','2:从首帧向东平移，时长四秒','3:沿首帧水平向东平移四秒，尾帧保持不动','2:下一段']);
+  expect(sent).toEqual([
+    guardedSent('1','向东，四秒'),
+    guardedSent('2','从首帧向东平移，时长四秒'),
+    guardedSent('3','沿首帧水平向东平移四秒，尾帧保持不动'),
+    guardedSent('2','下一段'),
+  ]);
   expect((await read()).workflow.phase).toBe('moved');
   expect((await read(2)).workflow.phase).toBe('revising');
   expect((await read(3)).workflow.phase).toBe('archived');
@@ -99,7 +107,7 @@ it('skips signed out or empty accounts before uploading, reports them and never 
   create=id=>id==='2'?{inspect:async()=>({state:'quota',remaining:0,preview})}:{};
   await post();
   await scan(18);
-  expect(sent).toEqual(['3:向东，四秒']);
+  expect(sent).toEqual([guardedSent('3','向东，四秒')]);
   expect(events.some(e=>e.event==='login')).toBe(true);
   expect(events.some(e=>e.event==='quota')).toBe(true);
   expect(opened).toEqual(closed);
@@ -137,7 +145,7 @@ it('does not let a later pool permission apply to a previously queued shot', asy
   await enable(['2']);
   await post('A2');
   await scan(24);
-  expect(sent).toEqual(['2:向东，四秒']);
+  expect(sent).toEqual([guardedSent('2','向东，四秒')]);
   expect((await read()).submission.state).toBe('held');
 });
 

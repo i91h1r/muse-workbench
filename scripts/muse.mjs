@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 
 const usage = 'info、task submit draft.json [--wait] 、task status|wait ID VERSION [--after-approval] 、task respond ID VERSION answer.json [--wait] 或 worker resume codex|claude|gemini|antigravity，指定 --root 项目目录 [--group 分组] [--timeout 秒，0 或省略为不限时]';
-const PUBLIC_STORAGE_PROMPT_RE = /临时存储|48\s*小时.{0,12}(?:下载)?链接|公开(?:下载)?链接|temporary\s*storage|public\s*(?:download\s*)?link/i;
+const PUBLIC_STORAGE_PROMPT_RE = /临时存储|臨時存儲|一時ストレージ|muse\s*(?:temp(?:orary)?\s*)?storage|48\s*(?:小时|小時|時間|hours?|hrs?|시간|stunden|heures|horas|ore|часов).{0,16}(?:下载|下載|ダウンロード|download|링크|link|lien|enlace|ссылк)|公开(?:下载)?链接|公開(?:下載)?(?:連結|鏈接)|公開(?:ダウンロード)?リンク|public\s*(?:download\s*)?link|temporary\s*storage|공개\s*(?:다운로드\s*)?링크|öffentliche[rn]?\s*link|lien\s*public|enlace\s*público|link\s*público|link\s*pubblico|публичн\w*\s*ссылк/i;
 const CLI_WORKERS = ['codex', 'claude', 'gemini', 'antigravity'];
 const fail = message => { throw new Error(message); };
 const stat = file => lstatSync(file, { throwIfNoEntry: false });

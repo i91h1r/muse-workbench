@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { DialogueProbe, MemberInfo, MemberState, PoolInput, PoolSettings, ProjectTask, ProjectView, SendResult } from '../../shared/collaboration';
+import type { DialogueProbe, MemberInfo, MemberState, PoolInput, PoolSettings, ProjectTask, ProjectView, PublicUpload, SendResult } from '../../shared/collaboration';
 import {
   computeDynamicQuotaRecovery,
   parseQuotaRetryAtFromText,
@@ -49,6 +49,7 @@ export interface PoolWorker {
   read(): Promise<Report>;
   collect(sample: DialogueProbe): Promise<Uint8Array | null>;
   decideApproval?(decision: 'allow_once' | 'deny', approvalId?: string): Promise<{ decided: number; remaining: number }>;
+  reportExternalApproval?(approval: PublicUpload | null): void;
   canReveal?(): boolean;
   reveal?(): void;
   close(): void;
@@ -447,6 +448,16 @@ export class ProductionPool {
     }
   }
   occupied(id:string) { return [...this.leases].some(l=>l.id===id); }
+  reportBrowserApproval(accountId: string, approval: PublicUpload | null): boolean {
+    let notified = false;
+    for (const l of this.leases) {
+      if (l.id === accountId && !l.cancelled && l.worker?.reportExternalApproval) {
+        l.worker.reportExternalApproval(approval);
+        notified = true;
+      }
+    }
+    return notified;
+  }
   inUse(root:string) { return [...this.leases].some(l=>l.root===root); }
 }
 

@@ -85,14 +85,14 @@ export function formatMuseErrorStatusLabel(raw: string | null | undefined): stri
     s.includes('断开') ||
     s.includes('网络') ||
     s.includes('超时') ||
-    /連線中斷|已中斷|已斷線|無法連線|網路|逾時|接続切れ|接続が切れ|接続でき|ネットワーク/.test(s)
+    /連線中斷|已中斷|已斷線|無法連線|網路|逾時|接続切れ|接続が切れ|接続でき|ネットワーク|연결 끊김|오프라인|네트워크|verbindung getrennt|hors ligne|déconnecté|sin conexión|desconectado|disconnesso|нет соединения|отключено/i.test(s)
   ) {
     return '连接已断开';
   }
   if (/[频頻]繁/.test(s) || s.includes('限流')) {
     return '请求受限';
   }
-  if (lower.includes('fail') || lower.includes('error') || lower.includes('something went wrong') || s.includes('失败') || s.includes('报错') || s.includes('错误') || /エラー|失敗|錯誤/.test(s)) {
+  if (lower.includes('fail') || lower.includes('error') || lower.includes('something went wrong') || s.includes('失败') || s.includes('报错') || s.includes('错误') || /エラー|失敗|錯誤|실패|오류|fehler|erreur|falló|falha|errore|ошибка/i.test(s)) {
     return '生成失败';
   }
   return s.length > 16 ? `${s.slice(0, 16)}…` : s;
@@ -103,7 +103,14 @@ export function formatMusePausedStatusLabel(raw: string | null | undefined): str
   const s = (raw || '').trim();
   if (!s) return '任务已暂停';
   const lower = s.toLowerCase();
-  if (lower.includes('waiting') || lower.includes('confirm') || lower.includes('approval') || s.includes('等待') || /确认|確認|承認待ち|等待授權/.test(s)) {
+  if (
+    lower.includes('approval') ||
+    lower.includes('permission') ||
+    /授权|授權|承認が必要|要承認|許可が必要|許可待ち|승인 필요|승인 대기|허가 필요|genehmigung|erlaubnis|autorisation|aprobación|aprovação|approvazione|разрешение/i.test(s)
+  ) {
+    return '待你授权';
+  }
+  if (lower.includes('waiting') || lower.includes('confirm') || s.includes('等待') || /确认|確認|承認待ち|確認待ち|대기|warten|en attente|esperando|aguardando|in attesa|ожидание/i.test(s)) {
     return '等待确认中';
   }
   return '任务已暂停';
@@ -113,14 +120,18 @@ export function formatMuseWorkStatusLabel(raw: string | null | undefined): strin
   const s = (raw || '').trim();
   if (!s) return 'Muse 工作中';
   const lower = s.toLowerCase();
-  if (lower.includes('preparing') || /准备|準備/.test(s)) return '准备视频项目中';
-  if (lower.includes('render') || /渲染|レンダリング/.test(s)) return '视频渲染中';
-  if (lower.includes('generat') || /生成|產生|作成中/.test(s)) return '内容生成中';
-  if (lower.includes('think') || s.includes('思考')) return '深度思考中';
-  if (lower.includes('analyz') || s.includes('分析')) return '素材分析中';
-  if (lower.includes('upload') || /上[传傳]|アップロード/.test(s)) return '资源上传中';
-  if (lower.includes('edit') || lower.includes('compos') || /剪[辑輯]|編集/.test(s)) return '画面合成中';
-  if (lower.includes('work') || lower.includes('process') || /处理|處理|処理|作業|工作/.test(s)) {
+  if (lower.includes('preparing') || /准备|準備|준비|vorbereit|préparation|preparando|подготовка/i.test(s)) {
+    return lower.includes('video') || /视频|影片|動画|비디오|vidéo|vídeo|видео/i.test(s)
+      ? '准备视频项目中'
+      : '准备项目中';
+  }
+  if (lower.includes('render') || /渲染|レンダリング|렌더링|rendu|renderizando|рендеринг/i.test(s)) return '视频渲染中';
+  if (lower.includes('generat') || /生成|產生|作成中|생성|generier|génération|generando|gerando|generazione|генерация/i.test(s)) return '内容生成中';
+  if (lower.includes('think') || /思考|考え中|생각|nachdenken|réflexion|pensando|думает/i.test(s)) return '深度思考中';
+  if (lower.includes('analyz') || /分析|분석|analys|analizando|анализ/i.test(s)) return '素材分析中';
+  if (lower.includes('upload') || /上[传傳]|アップロード|업로드|hochladen|téléversement|subiendo|enviando|caricamento|загрузка/i.test(s)) return '资源上传中';
+  if (lower.includes('edit') || lower.includes('compos') || /剪[辑輯]|編集|편집|bearbeit|édition|editando|редактирование/i.test(s)) return '画面合成中';
+  if (lower.includes('work') || lower.includes('process') || /处理|處理|処理|作業|工作|작업|처리|verarbeit|traitement|procesando|processando|elaborazione|обработка/i.test(s)) {
     return '任务处理中';
   }
   return s.length > 18 ? `${s.slice(0, 18)}…` : s;
@@ -189,11 +200,11 @@ export function buildMuseTaskProbeScript(): string {
         }
       };
 
-      const WORKING_RE = /\\b(preparing|generating|rendering|working|thinking|creating|processing|analyzing|building|composing|editing|exporting|running|planning|searching|queued|starting|scripting|animating|storyboarding|executing)\\b|正在准备|正在準備|准备视频|準備影片|生成中|正在生成|正在產生|產生中|正在处理|正在處理|正在編輯|正在编辑|渲染中|正在渲染|思考中|处理中|處理中|工作中|规划中|規劃中|排[队隊]中|[执執]行中|正在上[传傳]|上[传傳]中|[编編][辑輯]中|合成中|動画プロジェクト|作成中|準備中|レンダリング|処理中|作業中|分析中|アップロード中|編集中|キュー待ち|生成しています/i;
-      const IDLE_RE = /^(connected|ready|online|idle|done|completed|已连接|已連線|已連接|在线|線上|就绪|就緒|完成|已完成|生成完成|生成完畢|接続済み|リンク済み|待機中|待机中?|完了|生成完了|準備完了)$/i;
-      const PAUSED_RE = /\\b(paused|waiting for (your )?(input|confirmation|approval)|awaiting confirmation|needs? your input)\\b|已[暂暫]停|[暂暫]停中|等待批准|等待認可|等待确认|等待確認|等待授[权權]|等待回复|等待回覆|一時停止|確認待ち|承認待ち|入力待ち/i;
+      const WORKING_RE = /\\b(preparing|generating|rendering|working|thinking|creating|processing|analyzing|building|composing|editing|exporting|running|planning|searching|queued|starting|scripting|animating|storyboarding|executing)\\b|正在准备|正在準備|准备视频|準備影片|生成中|正在生成|正在產生|產生中|正在处理|正在處理|正在編輯|正在编辑|渲染中|正在渲染|思考中|处理中|處理中|工作中|规划中|規劃中|排[队隊]中|[执執]行中|正在上[传傳]|上[传傳]中|[编編][辑輯]中|合成中|動画プロジェクト|作成中|準備中|レンダリング|処理中|作業中|分析中|アップロード中|編集中|キュー待ち|生成しています|생성 중|작업 중|처리 중|준비 중|렌더링|분석 중|wird erstellt|generiert|arbeitet|verarbeitet|en cours|génération|traitement|generando|procesando|trabajando|gerando|processando|generazione|elaborazione|генерация|обработка/i;
+      const IDLE_RE = /^(connected|ready|online|idle|done|completed|已连接|已連線|已連接|在线|線上|就绪|就緒|完成|已完成|生成完成|生成完畢|接続済み|リンク済み|待機中|待机中?|完了|生成完了|準備完了|연결됨|준비됨|온라인|대기 중|완료|verbunden|bereit|fertig|connecté|prêt|terminé|conectado|listo|completado|pronto|concluído|connesso|pronto|completato|подключено|готово)$/i;
+      const PAUSED_RE = /\\b(paused|waiting for (?:your )?(?:input|confirmation|approval)|awaiting (?:confirmation|approval)|needs? (?:your )?(?:input|approval)|approval (?:required|needed)|permission required)\\b|已[暂暫]停|[暂暫]停中|需要授[权權]|待授[权權]|等待批准|等待認可|等待确认|等待確認|等待授[权權]|等待回复|等待回覆|一時停止|確認待ち|承認待ち|承認が必要です|要承認|許可が必要|入力待ち|일시 중지|승인 필요|승인 대기|확인 대기|허가 필요|pausiert|genehmigung erforderlich|erlaubnis erforderlich|en pause|autorisation requise|approbation requise|en pausa|aprobación requerida|se requiere aprobación|em pausa|aprovação necessária|in pausa|approvazione richiesta|приостановлено|требуется (?:разрешение|подтверждение)/i;
       const classify = ${museLimitKind.toString()};
-      const ERROR_RE = /\\b(disconnected|connection lost|generation failed|failed to generate|something went wrong|unable to connect)\\b|连接断开|已断开|連線中斷|已中斷|已斷線|無法連線|生成失[败敗]|[请請]求失[败敗]|网络错误|網路錯誤|エラー|接続が切れ|接続できません|生成に失敗/i;
+      const ERROR_RE = /\\b(disconnected|connection lost|generation failed|failed to generate|something went wrong|unable to connect)\\b|连接断开|已断开|連線中斷|已中斷|已斷線|無法連線|生成失[败敗]|[请請]求失[败敗]|网络错误|網路錯誤|エラー|接続が切れ|接続できません|生成に失敗|연결 끊김|생성에 실패|오류가 발생|verbindung getrennt|fehlgeschlagen|etwas ist schiefgelaufen|déconnecté|échec de la génération|quelque chose s['’]est mal passé|desconectado|error al generar|algo salió mal|falha ao gerar|algo deu errado|disconnesso|generazione non riuscita|отключено|ошибка генерации/i;
 
       let isWorking = false;
       let isExplicitIdle = false;

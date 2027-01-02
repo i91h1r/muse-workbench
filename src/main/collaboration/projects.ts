@@ -6,7 +6,7 @@ import {
   CAPABILITIES_NAME, CLI_WORKER_COMMANDS, CLI_WORKER_KINDS, CLI_WORKER_LABELS,
   CONFIG_NAME as CONFIG, GUIDE_NAME, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
   type CliWorkersSettings, type DeliverableMediaKind, type DeskState, type ProjectCapabilitiesSnapshot, type ProjectChoice, type ProjectConfig,
-  type ProjectTask, type ProjectView, type TaskInput, type TaskUpdate, type DeskAction, type DialogueTarget,
+  type ProjectTask, type ProjectView, type PublicUpload, type TaskInput, type TaskUpdate, type DeskAction, type DialogueTarget,
   type SendResult, type DialogueProbe, type AgentSettings, type AgentName, type PoolInput, museLimitKind, limitLabels,
 } from '../../shared/collaboration';
 import { summarizeTasks } from '../../shared/taskProgress';
@@ -115,8 +115,9 @@ async function readReceipt(dir: string, name: string, input: TaskInput): Promise
           value.submission.progress < 0 || value.submission.progress > 100)) ||
         (value.submission.waiting !== undefined && typeof value.submission.waiting !== 'string') ||
         (value.submission.attempts !== undefined && (!Array.isArray(value.submission.attempts) ||
-          !value.submission.attempts.every((a: {account: string; reason: string}) =>
-            a && typeof a.account === 'string' && typeof a.reason === 'string'))) ||
+          !value.submission.attempts.every((a: {account: string; reason: string; at?: string}) =>
+            a && typeof a.account === 'string' && typeof a.reason === 'string' &&
+            (a.at === undefined || typeof a.at === 'string')))) ||
         (value.submission.reason !== undefined && typeof value.submission.reason !== 'string'))) {
       throw new Error('发送记录格式不正确，请检查回执');
     }
@@ -208,6 +209,10 @@ export class ProjectDesk {
 
   isAccountBusyInPool(accountId: string): boolean {
     return this.pool.occupied(accountId);
+  }
+
+  reportBrowserApproval(accountId: string, approval: PublicUpload | null): boolean {
+    return this.pool.reportBrowserApproval(accountId, approval);
   }
 
   reveal(root:string, key:string) {
@@ -1308,7 +1313,7 @@ export class ProjectDesk {
       const workflow=stage(project,hasBackup?'rebuild':'no_account',hasBackup?reason:'额度不足，等待可用的授权账号',task.agent);
       job.ticket=workflow.ticket;
       await this.writeReceipt(project,task,{muse,workflow,updatedAt:workflow.at,submission:{...sub,
-        state:sub.state==='sent'?'sent':'held',reason,attempts:[{account:l.account,reason}]}});
+        state:sub.state==='sent'?'sent':'held',reason,attempts:[{account:l.account,reason,at:workflow.at}]}});
       finish();
     };
     if (sub.state==='queued') {
@@ -1467,7 +1472,7 @@ export class ProjectDesk {
       stage(project, 'rebuild', failure, task.agent);
     job.ticket = workflow.ticket;
     await this.writeReceipt(project, task, { muse, workflow, updatedAt: workflow.at, submission: {
-      state: muse ? 'sent' : 'held', account, attempts: [{ account, reason: failure }], reason: workflow.reason,
+      state: muse ? 'sent' : 'held', account, attempts: [{ account, reason: failure, at: workflow.at }], reason: workflow.reason,
     } });
   }
 

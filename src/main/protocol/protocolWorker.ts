@@ -28,7 +28,8 @@ const PROTOCOL_MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
 const PRESENTATION_GRACE_MS = 35_000;
 const IDLE_TEXT_REPLY_GRACE_MS = 6_000;
 const SENTINEL_POLL_ACTIVE_MS = 3_000;
-const SENTINEL_POLL_BG_MS = 10_000;
+const SENTINEL_POLL_BG_MS = 8_000;
+const SENTINEL_REQUEST_TIMEOUT_MS = 15_000;
 
 export interface ProtocolClientLike {
   capabilities: string[];
@@ -48,6 +49,9 @@ export interface ProtocolClientLike {
     filename: string,
   ): Promise<{ type: 'file_ref'; mime_type: string; path: string; filename: string }>;
   downloadBytes(resourcePath: string, maxBytes?: number): Promise<Uint8Array>;
+  listPendingApprovalsResult?(
+    timeoutMs?: number,
+  ): Promise<{ ok: true; items: SentinelApprovalItem[] } | { ok: false; status?: number; error: string }>;
   listPendingApprovals?(timeoutMs?: number): Promise<SentinelApprovalItem[]>;
   decideApproval?(
     approvalId: string,
@@ -209,8 +213,8 @@ function detectFailureKind(text: string): 'quota' | 'rate' | 'request' | null {
 export function isPreGenerationStatusText(text: string): boolean {
   const s = text.trim();
   if (!s) return false;
-  if (/(?:无法|不能|抱歉|sorry|cannot|can't|unable to|refus|violat|policy)/i.test(s)) return false;
-  return /(?:正在(?:为你|为您)?(?:生成|制作|渲染|绘制|创建|处理)|开始(?:生成|制作|渲染)|稍候|请稍等|generating|creating|rendering|working on|starting to (?:generate|create|render)|i['’]ll (?:generate|create|make|render))/i.test(
+  if (/(?:无法|無法|不能|抱歉|申し訳|できま|죄송|불가|leider|kann nicht|désolé|impossible|lo siento|no puedo|sorry|cannot|can't|unable to|refus|violat|policy)/i.test(s)) return false;
+  return /(?:正在(?:为你|为您|為你|為您)?(?:生成|制作|製作|渲染|绘制|繪製|创建|創建|处理|處理)|开始(?:生成|制作|渲染)|稍候|请稍等|請稍等|生成(?:して|中)|作成(?:して|中)|レンダリング|しばらくお待ち|생성(?:하고| 중)|만들고 있|잠시만 기다려|erstell|generier|wird erstellt|en cours de génération|génération en cours|generando|creando|gerando|criando|generazione in corso|генерация|generating|creating|rendering|working on|starting to (?:generate|create|render)|i['’]ll (?:generate|create|make|render))/i.test(
     s,
   );
 }
@@ -254,10 +258,21 @@ function formatByteSize(val: unknown): string {
 }
 
 const APPROVAL_RESOLVED_EVENT_RE = /(?:resolved|decided|cleared|dismissed|approved|denied|cancelled|canceled|completed|closed)/i;
-const APPROVAL_EVENT_RE = /(?:approval|permission|consent)/i;
-const IDLE_ACTIVITY_RE = /^(?:idle|ready|connected|standby|done|completed|waiting_for_user|awaiting_input|waiting_for_input|paused|needs_input|input_required)$/i;
-const ACTIVE_ACTIVITY_RE = /^(?:making_something|working|responding|thinking|running|generating|rendering|processing|planning|executing|searching)$/i;
+const APPROVAL_EVENT_RE = /(?:approval|permission|consent|confirm)/i;
+const MULTILINGUAL_APPROVAL_TEXT_RE =
+  /approval|permission|confirm|批准|审批|審批|授权|授權|承認が必要|承認待ち|許可が必要|要承認|승인|허가|genehmigung|erlaubnis|autorisation|aprobación|aprovação|approvazione|разрешение|подтверждение/i;
+const IDLE_ACTIVITY_RE = /^(?:idle|ready|connected|online|standby|done|completed|waiting_for_user|awaiting_input|waiting_for_input|paused|needs_input|input_required)$/i;
+const ACTIVE_ACTIVITY_RE = /^(?:making_something|working|responding|composing|thinking|running|generating|rendering|processing|planning|executing|searching|compacting)$/i;
 const TERMINAL_OR_PAUSED_TASK_STATUS_RE = /^(?:idle|completed|done|failed|error|cancelled|canceled|paused|suspended|waiting_for_input|awaiting_input|waiting_for_user|needs_input)$/i;
+
+function isApprovalActivity(code: string, activityText = ''): boolean {
+  const norm = code.trim().toLowerCase();
+  if (norm === 'needs_approval' || APPROVAL_EVENT_RE.test(norm)) return true;
+  if (ACTIVE_ACTIVITY_RE.test(norm) || IDLE_ACTIVITY_RE.test(norm) || norm === 'waiting_for_subagents') {
+    return false;
+  }
+  return Boolean(activityText && MULTILINGUAL_APPROVAL_TEXT_RE.test(activityText));
+}
 
 /**
  * 从 Noise 订阅事件中提取 Muse 授权/确认请求（如公开链接上传授权、高风险工具确认）。
@@ -280,7 +295,8 @@ export function extractApprovalFromEvent(
 
   if (lowerName === 'agent.status') {
     const code = String(payload.activity_code ?? payload.status ?? '').toLowerCase();
-    if (APPROVAL_EVENT_RE.test(code)) {
+    const activityText = String(payload.activity_text ?? '');
+    if (isApprovalActivity(code, activityText)) {
       return { kind: 'requested', approval: parseApprovalPayload(payload) };
     }
   }
@@ -332,8 +348,14 @@ function parseApprovalPayload(payload: Record<string, unknown>): PublicUpload {
   );
   const rawId = src.approval_id ?? src.id ?? payload.approval_id ?? payload.id;
   const approvalId =
-    typeof rawId === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(rawId.trim()) ? rawId.trim() : undefined;
-  return { file: fileText, size, expires, ...(approvalId ? { approvalId } : {}) };
+    typeof rawId === 'string' && /^[^\x00-\x1f\x7f\s]{1,160}$/.test(rawId.trim()) ? rawId.trim() : undefined;
+  return {
+    file: fileText,
+    size,
+    expires,
+    requestedAt: new Date().toISOString(),
+    ...(approvalId ? { approvalId } : {}),
+  };
 }
 
 /**
@@ -448,7 +470,9 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   const candidates: GeneratedMediaCandidate[] = [];
   const extractedOptions: string[] = [];
   let pendingApproval: PublicUpload | null = null;
+  let externalApproval: PublicUpload | null = null;
   let pendingSentinelApprovals: SentinelApprovalItem[] = [];
+  let lastAgentActivityIsApproval = false;
   let lastSentinelPollAt = 0;
   let sentinelDirty = false;
   let sawTurnStarted = false;
@@ -558,7 +582,9 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     candidates.length = 0;
     extractedOptions.length = 0;
     pendingApproval = null;
+    externalApproval = null;
     pendingSentinelApprovals = [];
+    lastAgentActivityIsApproval = false;
     lastSentinelPollAt = 0;
     sentinelDirty = false;
     sawTurnStarted = false;
@@ -587,6 +613,10 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       size: first.size || '',
       expires: first.expires || '',
       approvalId: first.id,
+      requestedAt:
+        first.requestedAtMs && Number.isFinite(first.requestedAtMs)
+          ? new Date(first.requestedAtMs).toISOString()
+          : pendingApproval?.requestedAt || new Date().toISOString(),
       ...(first.title ? { title: first.title } : {}),
       ...(first.summary ? { summary: first.summary } : {}),
       ...(items.length > 1 ? { pendingCount: items.length } : {}),
@@ -595,8 +625,9 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   };
 
   const markApprovalCleared = () => {
-    const hadApproval = pendingApproval !== null || pendingSentinelApprovals.length > 0;
+    const hadApproval = pendingApproval !== null || externalApproval !== null || pendingSentinelApprovals.length > 0;
     pendingApproval = null;
+    externalApproval = null;
     pendingSentinelApprovals = [];
     if (hadApproval) {
       // 授权刚解决后重置静默宽限起点，防止用户审批耗时超过宽限期导致 read() 误判无成片退出
@@ -617,23 +648,38 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       pendingApproval = toPublicUploadFromSentinel(active);
       subagentActive = false;
       rootTaskActive = false;
-    } else if (authoritative && pendingApproval?.approvalId) {
+    } else if (authoritative && (pendingApproval?.approvalId || (!lastAgentActivityIsApproval && !externalApproval))) {
       markApprovalCleared();
     }
   };
 
   const refreshSentinelApprovals = async (force = false) => {
-    if (!client || client.isClosed() || !client.listPendingApprovals || !submitted) return;
+    if (
+      !client ||
+      client.isClosed() ||
+      (!client.listPendingApprovalsResult && !client.listPendingApprovals) ||
+      !submitted
+    ) {
+      return;
+    }
     const now = Date.now();
-    const minInterval = pendingApproval ? SENTINEL_POLL_ACTIVE_MS : SENTINEL_POLL_BG_MS;
+    const minInterval = pendingApproval || externalApproval ? SENTINEL_POLL_ACTIVE_MS : SENTINEL_POLL_BG_MS;
     if (!force && !sentinelDirty && now - lastSentinelPollAt < minInterval) return;
     sentinelDirty = false;
     lastSentinelPollAt = now;
     try {
-      const rows = await client.listPendingApprovals(5_000);
+      if (client.listPendingApprovalsResult) {
+        const res = await client.listPendingApprovalsResult(SENTINEL_REQUEST_TIMEOUT_MS);
+        if (res.ok) {
+          applySentinelList(res.items, true);
+        }
+        // 查询超时或报错绝不冒充「权威为空」，保持已有授权提示并在下一周期重试
+        return;
+      }
+      const rows = await client.listPendingApprovals!(SENTINEL_REQUEST_TIMEOUT_MS);
       applySentinelList(rows, true);
     } catch {
-      // Sentinel 为可选服务，临时不可用或超时绝不中断主聊天跟踪
+      // Sentinel 为可选服务，临时不可用或超时绝不中断主聊天跟踪，也绝不误清已捕获的授权
     }
   };
 
@@ -704,15 +750,22 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
 
       if (name === 'agent.status') {
         const code = String(p.activity_code ?? p.status ?? '').toLowerCase();
+        const activityText = String(p.activity_text ?? '');
         const subCount = Number(p.count ?? 0);
-        if (APPROVAL_EVENT_RE.test(code)) {
+        if (isApprovalActivity(code, activityText)) {
+          lastAgentActivityIsApproval = true;
           sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
         } else if (code === 'waiting_for_subagents' || subCount > 0) {
+          lastAgentActivityIsApproval = false;
           if (pendingApproval) {
-            markApprovalCleared();
-            sentinelDirty = true;
+            if (!client?.listPendingApprovalsResult && !client?.listPendingApprovals && !pendingApproval.approvalId && !externalApproval) {
+              markApprovalCleared();
+            } else {
+              // 不直接清空待决审批，先触发 Sentinel 权威复核；若确已处理则由 refreshSentinelApprovals 清理
+              sentinelDirty = true;
+            }
           }
           sawToolOrPlaceholder = true;
           subagentActive = true;
@@ -721,9 +774,13 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           idleSince = 0;
           progress = Math.max(progress, 60);
         } else if (ACTIVE_ACTIVITY_RE.test(code)) {
+          lastAgentActivityIsApproval = false;
           if (pendingApproval) {
-            markApprovalCleared();
-            sentinelDirty = true;
+            if (!client?.listPendingApprovalsResult && !client?.listPendingApprovals && !pendingApproval.approvalId && !externalApproval) {
+              markApprovalCleared();
+            } else {
+              sentinelDirty = true;
+            }
           }
           sawToolOrPlaceholder = true;
           rootTaskActive = true;
@@ -731,6 +788,8 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           idleSince = 0;
           progress = Math.max(progress, 45);
         } else if (IDLE_ACTIVITY_RE.test(code) || (!code && subCount === 0)) {
+          lastAgentActivityIsApproval = false;
+          if (pendingApproval) sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
           sawExplicitIdle = true;
@@ -744,14 +803,14 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         const taskStatus = String(p.status ?? '').toLowerCase();
         if (isRoot) sawRootTaskStatus = true;
         if (APPROVAL_EVENT_RE.test(taskStatus)) {
+          lastAgentActivityIsApproval = true;
           sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
         } else if (activeSub > 0) {
-          if (pendingApproval) {
-            markApprovalCleared();
-            sentinelDirty = true;
-          }
+          // 根任务或子代理等待审批期间 task.status 仍可能持续上报 running/active_subagent_count，
+          // 严禁在此清除 pendingApproval，只标脏交由 Sentinel 权威复核。
+          if (pendingApproval) sentinelDirty = true;
           sawToolOrPlaceholder = true;
           subagentActive = true;
           rootTaskActive = true;
@@ -759,10 +818,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           idleSince = 0;
           progress = Math.max(progress, 60);
         } else if (taskStatus === 'running' || taskStatus === 'pending_init') {
-          if (pendingApproval) {
-            markApprovalCleared();
-            sentinelDirty = true;
-          }
+          if (pendingApproval) sentinelDirty = true;
           sawToolOrPlaceholder = true;
           if (isRoot) {
             rootTaskActive = true;
@@ -771,6 +827,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           }
           progress = Math.max(progress, 30);
         } else if (isRoot && TERMINAL_OR_PAUSED_TASK_STATUS_RE.test(taskStatus)) {
+          if (pendingApproval) sentinelDirty = true;
           subagentActive = false;
           rootTaskActive = false;
           sawExplicitIdle = true;
@@ -1015,10 +1072,11 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
 
       await refreshSentinelApprovals(false);
 
-      if (pendingApproval) {
+      const activeApproval = pendingApproval ?? externalApproval;
+      if (activeApproval) {
         return {
           progress,
-          sample: { approval: pendingApproval },
+          sample: { approval: activeApproval },
         };
       }
 
@@ -1168,6 +1226,21 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         markApprovalCleared();
       }
       return { decided, remaining: pendingSentinelApprovals.length };
+    },
+
+    reportExternalApproval(approval: PublicUpload | null) {
+      if (approval) {
+        externalApproval = {
+          ...approval,
+          requestedAt: approval.requestedAt || externalApproval?.requestedAt || new Date().toISOString(),
+        };
+        sentinelDirty = true;
+      } else {
+        externalApproval = null;
+        if (pendingApproval && !pendingApproval.approvalId) {
+          sentinelDirty = true;
+        }
+      }
     },
 
     canReveal() {

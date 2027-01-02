@@ -118,6 +118,7 @@ export interface PublicUpload {
   summary?: string;
   pendingCount?: number;
   canDecide?: boolean;
+  requestedAt?: string;
 }
 
 export type DeliverableMediaKind = 'video' | 'image' | 'audio';
@@ -151,13 +152,13 @@ export const limitLabels = {
 // 页面探测和回执使用同一个判定函数。此函数也会直接在隔离页面中执行，不能依赖外部变量。
 export function museLimitKind(text: string): MuseLimitKind | undefined {
   const s = text.normalize('NFKC').replace(/\s+/g, ' ')
-    .replace(/(?:未|没有|沒有)(?:[达達]到|超[过過])|(?:not|n't|not yet) (?:reached|exceeded)|上限に達していません/gi, '');
-  if (/rate limit|too many requests|请求过于频繁|請求過於頻繁|リクエストが多すぎ/i.test(s)) return 'rate';
+    .replace(/(?:未|没有|沒有)(?:[达達]到|超[过過])|(?:not|n't|not yet) (?:reached|exceeded)|上限に達していません|한도에 도달하지|nicht erreicht|pas atteint|no (?:ha )?alcanzado/gi, '');
+  if (/rate limit|too many requests|请求过于频繁|請求過於頻繁|リクエストが多すぎ|요청이 너무 많|zu viele anfragen|trop de requêtes|demasiadas solicitudes|muitas solicitações|troppe richieste|слишком много запросов/i.test(s)) return 'rate';
   if (/video_daily_budget_exhausted|budget_exhausted|insufficient_quota|予算超過|予算上限/i.test(s)) return 'quota';
-  const reached = /(?:已[达達]|[达達]到|超[过過]|超出).{0,24}上限|上限(?:已[达達]|已超|已[满滿]|に達し|を超え|です)|(?:quota|limit) (?:has been )?(?:exceeded|reached)|(?:reached|exceeded) .{0,36}limit|(?:video limit|limit of \d+ videos) (?:for|on) this request|(?:video limit) .{0,36}(?:reached|exceeded)/i.test(s);
-  if (reached && /(?:本次|[这這]次|[这這]个|這個|[单單]次|每[个個次]|[每本该該])[^。.!！]{0,12}(?:[请請]求|生成任[务務])|[请請]求(?:已|[达達]|超)|(?:この|今回の|1回の|一度の)リクエスト|(?:this|single|per|each) (?:video )?request/i.test(s)) return 'request';
-  if (/(?:[额額]度|[积積]分|[点點][数數]|配[额額]|[余餘][额額])(?:(?:[还還]是?|仍然?|依然|也|都|暂[时時]?|目前|现[在]?|已[经經]?|早就|全[部]?|基[本]?|彻底|徹底|确实|確實|真[的]?|刚刚|剛剛){0,4})(?:用[尽盡]|耗[尽盡]|用完|用光|耗光|不足|不[够夠]|[为為]零|清零|[归歸]零|没恢复|沒恢復|尚未恢复|尚未恢復)|(?:クレジット|ポイント|利用枠|残高)(?:が|は|を|の残高が)?(?:不足|足りな|足りません|ありません|なくな|使い切|使い果た)|(?:insufficient|not enough|out of|no more|no remaining|do not have enough|don['’]t have enough) (?:video |generation )?(?:credits?|quota)|(?:credits?|quota) (?:are |is |has been |still )?(?:insufficient|exhausted|depleted|used up)/i.test(s)) return 'quota';
-  if (reached) return /[额額]度|[点點][数數]|配[额額]|利用枠|クレジット|quota|credits?|daily limit|monthly limit|weekly|7\s*days?|7\s*天|週間|動画(?:生成)?上限|ビデオ(?:生成)?上限|视[频頻](?:生成)?上限|影片(?:生成)?上限|video (?:generation )?limit/i.test(s) ? 'quota' : 'unknown';
+  const reached = /(?:已[达達]|[达達]到|超[过過]|超出).{0,24}上限|上限(?:已[达達]|已超|已[满滿]|に達し|を超え|です)|(?:quota|limit) (?:has been )?(?:exceeded|reached)|(?:reached|exceeded) .{0,36}limit|(?:video limit|limit of \d+ videos) (?:for|on) this request|(?:video limit) .{0,36}(?:reached|exceeded)|한도(?:에 도달|를 초과)|limit(?:s)? (?:erreicht|überschritten)|limite (?:atteinte|dépassée)|límite (?:alcanzado|superado|excedido)|limite (?:atingido|excedido)|limite (?:raggiunto|superato)|лимит.{0,32}(?:исчерпан|достигнут|превышен)/i.test(s);
+  if (reached && /(?:本次|[这這]次|[这這]个|這個|[单單]次|每[个個次]|[每本该該])[^。.!！]{0,12}(?:[请請]求|生成任[务務])|[请請]求(?:已|[达達]|超)|(?:この|今回の|1回の|一度の)リクエスト|(?:this|single|per|each) (?:video )?request|이번 요청|diese anfrage|cette requête|esta solicitud|esta solicitação|questa richiesta|этот запрос/i.test(s)) return 'request';
+  if (/(?:[额額]度|[积積]分|[点點][数數]|配[额額]|[余餘][额額])(?:(?:[还還]是?|仍然?|依然|也|都|暂[时時]?|目前|现[在]?|已[经經]?|早就|全[部]?|基[本]?|彻底|徹底|确实|確實|真[的]?|刚刚|剛剛){0,4})(?:用[尽盡]|耗[尽盡]|用完|用光|耗光|不足|不[够夠]|[为為]零|清零|[归歸]零|没恢复|沒恢復|尚未恢复|尚未恢復)|(?:クレジット|ポイント|利用枠|残高)(?:が|は|を|の残高が)?(?:不足|足りな|足りません|ありません|なくな|使い切|使い果た)|(?:크레딧|할당량|포인트)(?:이|가)?\s*(?:부족|소진|없)|(?:guthaben|kontingent|credits?)\s*(?:aufgebraucht|erschöpft|nicht ausreichend)|(?:crédits?|quota)\s*(?:insuffisants?|épuisés?)|(?:créditos?|cuota)\s*(?:insuficientes?|agotad[oa]s?)|(?:créditos?|cota)\s*(?:insuficientes?|esgotad[oa]s?)|(?:crediti|quota)\s*(?:insufficienti|esaurit[oi])|(?:недостаточно|исчерпаны?)\s*(?:кредит|квот)|(?:insufficient|not enough|out of|no more|no remaining|do not have enough|don['’]t have enough) (?:video |generation )?(?:credits?|quota)|(?:credits?|quota) (?:are |is |has been |still )?(?:insufficient|exhausted|depleted|used up)/i.test(s)) return 'quota';
+  if (reached) return /[额額]度|[点點][数數]|配[额額]|利用枠|クレジット|크레딧|할당량|guthaben|kontingent|crédits?|créditos?|crediti|кредит|квот|quota|credits?|daily limit|monthly limit|weekly|7\s*days?|7\s*天|週間|주간|wöchentlich|hebdomadaire|semanal|settimanale|недел|動画(?:生成)?上限|ビデオ(?:生成)?上限|视[频頻](?:生成)?上限|影片(?:生成)?上限|동영상.{0,12}한도|(?:video|видео).{0,16}(?:limit|grenze|limite|límite|лимит)|лимит.{0,24}видео/i.test(s) ? 'quota' : 'unknown';
 }
 
 export type SendResult = 'attachment' | 'sent' | 'draft' | 'busy' | 'blocked' | 'uncertain' | 'missing' | MuseLimitKind;
@@ -196,7 +197,7 @@ export interface ProjectTask extends TaskInput {
     remoteId?: string;
     progress?: number;
     waiting?: string;
-    attempts?: { account: string; reason: string }[];
+    attempts?: { account: string; reason: string; at?: string }[];
   };
   workflow?: Workflow;
   notices?: AgentNotice[];

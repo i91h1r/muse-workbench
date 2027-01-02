@@ -26,7 +26,7 @@ function validContent(r: DialogueContent) {
 
 function validApproval(a: NonNullable<MuseDialogue['approval']>): boolean {
   if (!strings([a.file, a.size, a.expires], 3)) return false;
-  if (a.approvalId !== undefined && (typeof a.approvalId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(a.approvalId))) {
+  if (a.approvalId !== undefined && (typeof a.approvalId !== 'string' || !/^[^\x00-\x1f\x7f\s]{1,160}$/.test(a.approvalId))) {
     return false;
   }
   if (a.title !== undefined && (!plain(a.title) || a.title.length > 240)) return false;
@@ -35,6 +35,7 @@ function validApproval(a: NonNullable<MuseDialogue['approval']>): boolean {
     return false;
   }
   if (a.canDecide !== undefined && typeof a.canDecide !== 'boolean') return false;
+  if (a.requestedAt !== undefined && (typeof a.requestedAt !== 'string' || a.requestedAt.length > 64)) return false;
   return true;
 }
 
@@ -78,6 +79,7 @@ export function nextDialogue(previous: MuseDialogue | undefined,
       ...(sample.approval.summary ? { summary: sample.approval.summary } : {}),
       ...(sample.approval.pendingCount && sample.approval.pendingCount > 1 ? { pendingCount: sample.approval.pendingCount } : {}),
       ...(sample.approval.canDecide ? { canDecide: true } : {}),
+      ...(sample.approval.requestedAt ? { requestedAt: sample.approval.requestedAt } : {}),
     };
     if (!validApproval(approval)) throw new Error('授权提示无法识别');
     return { state: 'needs_approval', approval, replies };
@@ -97,8 +99,8 @@ export function nextDialogue(previous: MuseDialogue | undefined,
       JSON.stringify(content) === JSON.stringify({ text: last.text, options: last.options, expires: last.expires, media: last.media })) return idle;
   const limitKind = museLimitKind(text);
   const failed = !media.length && !options.length && text.length < 400 &&
-    !/如果|可能|正在|[?？]|場合|処理中|\b(?:if|may|might|processing)\b/i.test(text) &&
-    /(?:生成|渲染|任[务務])失[败敗]|生成に失敗しました|(?:generation|render|job) (?:has )?failed|failed to (?:generate|render)/i.test(text);
+    !/如果|可能|正在|[?？]|場合|処理中|만약|처리 중|wenn|falls|si |se |если|\b(?:if|may|might|processing)\b/i.test(text) &&
+    /(?:生成|渲染|任[务務])失[败敗]|生成に失敗しました|생성에 실패|fehlgeschlagen|échec de la génération|error al generar|falha ao gerar|generazione non riuscita|ошибка генерации|(?:generation|render|job) (?:has )?failed|failed to (?:generate|render)/i.test(text);
   return {
     limitKind, state: limitKind ? 'request_limit' : failed ? 'failed' : options.length ? 'awaiting_decision' : 'reply',
     replies: [...replies, { ...content, source, at: new Date().toISOString(), file }],
@@ -123,9 +125,9 @@ export function observe(link: Subscription, sample: DialogueProbe, task: Project
 export function confirmedQuotaFailure(reply: MuseDialogue) {
   if (reply.state !== 'request_limit' || reply.limitKind !== 'quota' ||
       reply.replies.some(r => r.media.length || r.options.length || r.source !== 'muse' ||
-        /成功|已完成|已生成|已[产產]生|完了|生成しました|\b(?:completed|successfully|succeeded)\b/i.test(r.text))) return false;
+        /成功|已完成|已生成|已[产產]生|完了|生成しました|완료|생성되었|erfolgreich|terminé|completado|concluído|completato|успешно|\b(?:completed|successfully|succeeded)\b/i.test(r.text))) return false;
   const text = reply.replies.at(-1)?.text.normalize('NFKC') ?? '';
   if (!text || text.length > 400 || museLimitKind(text) !== 'quota' ||
-      /正在|[队隊]列|排[队隊]|生成中|如果|可能|假[如設设]|[?？]|キュー|処理中|場合|\b(?:if|may|might|queued|processing|generating|rendering)\b/i.test(text)) return false;
-  return /(?:生成|任[务務]|[请請]求|渲染)(?:并|並)?(?:未(?:能)?|[没沒]有)(?:[启啟][动動]|[开開]始|提交)|(?:生成|渲染|任[务務])失[败敗]|生成(?:に失敗|を開始でき|できませんでした)|(?:generation|render|job|request) (?:has |was |did |could )?(?:failed|not (?:start|submitted))|failed to (?:generate|start)/i.test(text);
+      /正在|[队隊]列|排[队隊]|生成中|如果|可能|假[如設设]|[?？]|キュー|処理中|場合|대기열|처리 중|생성 중|wenn|falls|en cours|procesando|processando|in corso|в очереди|\b(?:if|may|might|queued|processing|generating|rendering)\b/i.test(text)) return false;
+  return /(?:生成|任[务務]|[请請]求|渲染)(?:并|並)?(?:未(?:能)?|[没沒]有)(?:[启啟][动動]|[开開]始|提交)|(?:生成|渲染|任[务務])失[败敗]|生成(?:に失敗|を開始でき|できませんでした)|생성에 실패|시작할 수 없|fehlgeschlagen|konnte nicht gestartet|échec|n['’]a pas pu (?:démarrer|générer)|no se pudo (?:iniciar|generar)|falha ao (?:iniciar|gerar)|impossibile (?:avviare|generare)|не удалось (?:запустить|сгенерировать)|(?:generation|render|job|request) (?:has |was |did |could )?(?:failed|not (?:start|submitted))|failed to (?:generate|start)/i.test(text);
 }

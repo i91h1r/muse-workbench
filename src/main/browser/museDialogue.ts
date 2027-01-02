@@ -1,8 +1,8 @@
 import { museLimitKind, type DeliverableMediaKind, type DialogueProbe } from '../../shared/collaboration';
 
-export const REACT = /^(?:リアクションする|リアクションを追加|React|Add (?:a )?reaction|React to message|添加反应|添加表情|表态|回应|表情回应|表態|回應|新增回應|新增表情符號|加入表情回應|添加反應|表情回應)$/i;
-export const REPLY = /^(?:返信|返信する|メッセージに返信|Reply|Reply to message|回复|回覆|回复消息|回覆訊息)$/i;
-export const STOP = /^(?:stop(?: generating| response| generation)?|cancel generation|停止(?:生成|產生|回答|响应|回應|回覆)|中止生成|取消生成|生成を停止|応答を停止|生成を中止|回答を停止|停止)$/i;
+export const REACT = /^(?:リアクションする|リアクションを追加|React|Add (?:a )?reaction|React to message|添加反应|添加表情|表态|回应|表情回应|表態|回應|新增回應|新增表情符號|加入表情回應|添加反應|반응하기|반응 추가|Reagieren|Réagir|Reaccionar|Reagir|Reagisci|Отреагировать)$/i;
+export const REPLY = /^(?:返信|返信する|メッセージに返信|Reply|Reply to message|回复|回覆|回复消息|回覆訊息|답장|답장하기|Antworten|Répondre|Responder|Rispondi|Ответить)$/i;
+export const STOP = /^(?:stop(?: generating| response| generation)?|cancel generation|停止(?:生成|產生|回答|响应|回應|回覆)|中止生成|取消生成|生成を停止|応答を停止|生成を中止|回答を停止|停止|중지|생성 중지|Stoppen|Anhalten|Arrêter|Detener|Parar|Interrompi|Остановить)$/i;
 
 /** 仅检查最后一轮可见消息。取回成品时在同一轮内选取媒体，普通同步不读取资源地址。 */
 export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: DeliverableMediaKind }): string {
@@ -16,8 +16,8 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
       const kind = classify(el.innerText || '');
       if (kind) return {limit:true,kind};
     }
-    const scope = area('[aria-label="チャットメッセージ"],[aria-label="Chat messages" i],[aria-label="聊天消息"],[aria-label="聊天訊息"]') ||
-      area('[aria-label="チャットスレッド"],[aria-label="Chat thread" i],[aria-label="聊天会话"],[aria-label="聊天對話"]') ||
+    const scope = area('[aria-label="チャットメッセージ"],[aria-label="Chat messages" i],[aria-label="聊天消息"],[aria-label="聊天訊息"],[aria-label="채팅 메시지"],[aria-label="Chatnachrichten" i],[aria-label="Messages du chat" i],[aria-label="Mensajes del chat" i],[aria-label="Mensagens do chat" i]') ||
+      area('[aria-label="チャットスレッド"],[aria-label="Chat thread" i],[aria-label="聊天会话"],[aria-label="聊天對話"],[aria-label="채팅 스레드"]') ||
       area('main,[role="main"]') || document.body;
     const assistant = '[data-message-author-role="assistant"],[data-role="assistant"],[data-author="assistant"],[data-role="agent"],[data-testid="assistant-message"],.assistant-message,[class*="hatch-agent-bubble-bg"]';
     const user = '[data-message-author-role="user"],[data-role="user"],[data-author="user"],[data-testid="user-message"],.user-message,div[class*="chat-user-bubble"]';
@@ -74,8 +74,8 @@ export function buildMuseDialogueScript(result?: { sample: DialogueProbe; kind: 
       const file = s.match(/[「『“"]([^」』”"]+)[」』”"]/)?.[1] || s;
       return !secret.test(file) && /^[\p{L}\d _().-]{1,128}\.(?:mp4|mov|m4v|webm|jpe?g|png|webp|avif|gif|zip|pdf|wav|mp3|m4a|ogg|flac)$/iu.test(file) ? file : '';
     };
-    const positive = /^(?:继续|繼續|接受|[采採]用|[确確][认認]|修改|再修|重做|重新生成|重新產生|保留|选择|選擇|同意|拒[绝絕]|改用|Accept|Continue|Use |Revise|Fix |Try |Keep |Choose |Confirm|次へ|続ける|修正|再生成|承認|やり直す|採用|確認|選択)|(?:に進む|を修正|を採用|してください|を続ける)$/i;
-    const tools = /^(?:下[载載]|复制|複製|分享|预览|預覽|更多|重[试試]|播放|[暂暫]停|停止|回复|回覆|其他选项|其他選項|ダウンロード|共有|プレビュー|コピー|回答をコピー|再生|一時停止|返信|その他のオプション|動画の長さ|Download|Copy|Share|Play|Pause|Stop|Reply|More options|Video duration)/i;
+    const positive = /^(?:继续|繼續|接受|[采採]用|[确確][认認]|修改|再修|重做|重新生成|重新產生|保留|选择|選擇|同意|拒[绝絕]|改用|Accept|Continue|Use |Revise|Fix |Try |Keep |Choose |Confirm|次へ|続ける|修正|再生成|承認|やり直す|採用|確認|選択|계속|수락|확인|수정|다시 생성|Akzeptieren|Weiter|Bestätigen|Accepter|Continuer|Confirmer|Aceptar|Continuar|Confirmar|Aceitar|Accetta|Continua|Conferma|Принять|Продолжить|Подтвердить)|(?:に進む|を修正|を採用|してください|を続ける)$/i;
+    const tools = /^(?:下[载載]|复制|複製|分享|预览|預覽|更多|重[试試]|播放|[暂暫]停|停止|回复|回覆|其他选项|其他選項|ダウンロード|共有|プレビュー|コピー|回答をコピー|再生|一時停止|返信|その他のオプション|動画の長さ|Download|Copy|Share|Play|Pause|Stop|Reply|More options|Video duration|다운로드|복사|공유|미리보기|재생|일시정지|더보기|Herunterladen|Kopieren|Teilen|Vorschau|Télécharger|Copier|Partager|Aperçu|Descargar|Copiar|Compartir|Vista previa|Baixar|Scarica|Condividi|Скачать|Копировать|Поделиться)/i;
     function read(el) {
       if (el.matches('br')) return '\n';
       if (!visible(el)) return '';

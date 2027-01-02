@@ -58,6 +58,7 @@ class FakeProtocolClient implements ProtocolClientLike {
   streamStatus = 200;
   streamBody = '{"status":"ok"}';
   closed = false;
+  listPendingApprovalsResult?: ProtocolClientLike['listPendingApprovalsResult'];
   listPendingApprovals?: ProtocolClientLike['listPendingApprovals'];
   decideApproval?: ProtocolClientLike['decideApproval'];
 
@@ -1422,8 +1423,13 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
         },
       );
       const approvalRep = await appWorker.read();
-      expect(approvalRep.sample).toEqual({
-        approval: { file: 'EP03_VO_Act1_v1.mp4', size: '43.5 MB', expires: '48小时' },
+      expect(approvalRep.sample).toMatchObject({
+        approval: {
+          file: 'EP03_VO_Act1_v1.mp4',
+          size: '43.5 MB',
+          expires: '48小时',
+          requestedAt: expect.any(String),
+        },
       });
       expect(appWorker.canReveal?.()).toBe(true);
       appWorker.reveal?.();
@@ -1990,5 +1996,196 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
       db.close();
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('preserves Sentinel approval across task.status running and poll errors, parses multilingual/outgoing_media payloads, guards prompts, and formats task times', async () => {
+    const { parseSentinelApprovalsResponse } = await import('../../src/main/protocol/noiseClient');
+    const { generationPrompt, NO_PUBLIC_UPLOAD_GUARD } = await import('../../src/shared/generation');
+    const { museLimitKind } = await import('../../src/shared/collaboration');
+    const { formatMusePausedStatusLabel } = await import('../../src/main/browser/museTaskMonitor');
+    const { formatTaskShortTime, formatTaskFullTime } = await import('../../src/renderer/src/utils/formatTime');
+
+    // 1) Sentinel parser: empty pending_approvals falls through to pending, unwraps result/data, reads outgoing_media_payload & multilingual rows
+    const parsedFromFallback = parseSentinelApprovalsResponse({
+      ok: true,
+      result: {
+        pending_approvals: [],
+        pending: [
+          {
+            approval_id: 'apr_upload_jp_1',
+            status: 'pending',
+            requested_at_ms: 1798855320, // 10-digit seconds normalized to ms
+            approval_type: 'outgoing_media',
+            display: {
+              permission_question: { text: 'Museにこのファイルをアップロードして公開リンクを作成を許可しますか？' },
+              detail_rows: [
+                { label: 'ファイル', value: 'EP03_M02_anchor_v1.png' },
+                { label: 'サイズ', value: '3045289B' },
+                { label: '有効期限', value: '48時間後' },
+              ],
+            },
+            payload: {
+              type: 'outgoing_media',
+              outgoing_media_payload: {
+                filename: 'EP03_M02_anchor_v1.png',
+                size_bytes: 3045289,
+                expires_in_seconds: 172800,
+              },
+            },
+          },
+          {
+            approval_id: 'apr_upload_ko_2',
+            status: 'pending',
+            display: {
+              title: '파일 업로드 허용',
+              detail_rows: [
+                { label: '파일', value: 'clip_kr.mp4' },
+                { label: '크기', value: '12 MB' },
+                { label: '유효기간', value: '48시간' },
+              ],
+            },
+          },
+          {
+            approval_id: 'apr_upload_de_3',
+            status: 'pending',
+            payload: {
+              outgoing_media_payload: {
+                filename: 'voice_de.wav',
+                size_bytes: 2048000,
+                ttl_seconds: 172800,
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(parsedFromFallback).toHaveLength(3);
+    expect(parsedFromFallback[0]).toMatchObject({
+      id: 'apr_upload_jp_1',
+      file: 'EP03_M02_anchor_v1.png',
+      size: '3045289B',
+      expires: '48時間後',
+      requestedAtMs: 1798855320 * 1000,
+    });
+    expect(parsedFromFallback[1]).toMatchObject({
+      id: 'apr_upload_ko_2',
+      file: 'clip_kr.mp4',
+      size: '12 MB',
+      expires: '48시간',
+    });
+    expect(parsedFromFallback[2]).toMatchObject({
+      id: 'apr_upload_de_3',
+      file: 'voice_de.wav',
+      size: '2.0 MB',
+      expires: '2 天',
+    });
+
+    // 2) protocolWorker: task.status running & failed Sentinel poll must NEVER wipe active approval
+    const fake = new FakeProtocolClient();
+    let pollMode: 'error' | 'pending' | 'empty' = 'error';
+    fake.listPendingApprovalsResult = async () => {
+      if (pollMode === 'error') return { ok: false, error: 'timeout' };
+      if (pollMode === 'pending') {
+        return {
+          ok: true,
+          items: [
+            {
+              id: 'apr_m02_live',
+              title: 'Museにこのファイルをアップロードして公開リンクを作成を許可しますか？',
+              summary: 'EP03_M02_anchor_v1.png',
+              file: 'EP03_M02_anchor_v1.png',
+              size: '2.9 MB',
+              expires: '48時間後',
+              requestedAtMs: Date.now(),
+              decisionOptions: [{ kind: 'allow_once' }, { kind: 'deny' }],
+            },
+          ],
+        };
+      }
+      return { ok: true, items: [] };
+    };
+    fake.decideApproval = async () => ({ ok: true, status: 200 });
+
+    const worker = createNativeProtocolWorker({
+      task: makeTask({ output: 'EP03_M02_anchor_v1.png' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'ja-JP',
+      clientFactory: () => fake,
+    });
+    await worker.inspect();
+    await worker.submit(null, []);
+
+    // Japanese approval activity + concurrent task.status: running + Sentinel timeout
+    fake.events.push(
+      { seq: 1, event: 'agent.status', payload: { activity_code: 'pending_review', activity_text: '承認が必要です' } },
+      { seq: 2, event: 'task.status', payload: { status: 'running', active_subagent_count: 0 } },
+    );
+    const firstRead = await worker.read();
+    expect(firstRead.sample && 'approval' in firstRead.sample).toBe(true);
+
+    // Sentinel recovers and upgrades approval with real approvalId + canDecide: true
+    pollMode = 'pending';
+    fake.events.push({ seq: 3, event: 'task.status', payload: { status: 'running' } });
+    const upgraded = await worker.read();
+    expect(upgraded.sample && 'approval' in upgraded.sample).toBe(true);
+    if (upgraded.sample && 'approval' in upgraded.sample) {
+      expect(upgraded.sample.approval.approvalId).toBe('apr_m02_live');
+      expect(upgraded.sample.approval.file).toBe('EP03_M02_anchor_v1.png');
+      expect(upgraded.sample.approval.canDecide).toBe(true);
+      expect(upgraded.sample.approval.requestedAt).toBeTruthy();
+    }
+
+    // Subsequent Sentinel poll error must STILL preserve the approval card
+    pollMode = 'error';
+    fake.events.push({ seq: 4, event: 'task.status', payload: { status: 'running' } });
+    const keptOnError = await worker.read();
+    expect(keptOnError.sample && 'approval' in keptOnError.sample).toBe(true);
+
+    // Authoritative empty after decision clears approval
+    pollMode = 'empty';
+    fake.events.push({ seq: 5, event: 'agent.status', payload: { activity_code: 'making_something' } });
+    const cleared = await worker.read();
+    expect(cleared.sample).toEqual({ userTurn: true });
+
+    // Foreground external approval fallback surfaces immediately when reported
+    worker.reportExternalApproval?.({ file: 'EP03_M02_anchor_v1.png', size: '3045289B', expires: '48時間後' });
+    pollMode = 'error';
+    const fromBrowser = await worker.read();
+    expect(fromBrowser.sample && 'approval' in fromBrowser.sample).toBe(true);
+    worker.close();
+
+    // 3) generationPrompt anti-upload guard & multilingual opt-out
+    const plainTask = makeTask({ pool: 'accounts', aspect_ratio: undefined, duration: undefined, resolution: undefined, prompt: '画一幅盛唐长安夜色' });
+    const guarded = generationPrompt(plainTask);
+    expect(guarded).toContain(NO_PUBLIC_UPLOAD_GUARD);
+    expect(guarded.endsWith(plainTask.prompt)).toBe(true);
+
+    const optOutEn = generationPrompt(makeTask({ pool: 'accounts', prompt: 'Upload to temporary storage with a public download link' }));
+    expect(optOutEn).not.toContain(NO_PUBLIC_UPLOAD_GUARD);
+    const optOutJa = generationPrompt(makeTask({ pool: 'accounts', prompt: '一時ストレージにアップロードして公開リンクを作成してください' }));
+    expect(optOutJa).not.toContain(NO_PUBLIC_UPLOAD_GUARD);
+
+    // 4) Multilingual limit & paused label recognition
+    expect(museLimitKind('주간 동영상 생성 한도에 도달했습니다')).toBe('quota');
+    expect(museLimitKind('Zu viele Anfragen, bitte warten')).toBe('rate');
+    expect(museLimitKind('Crédits insuffisants pour générer')).toBe('quota');
+    expect(museLimitKind('Лимит генерации видео исчерпан')).toBe('quota');
+    expect(formatMusePausedStatusLabel('承認が必要です')).toBe('待你授权');
+    expect(formatMusePausedStatusLabel('승인 필요')).toBe('待你授权');
+    expect(formatMusePausedStatusLabel('Genehmigung erforderlich')).toBe('待你授权');
+    expect(formatMusePausedStatusLabel('Autorisation requise')).toBe('待你授权');
+
+    // 5) Timestamp formatting helper
+    const refNow = new Date(2027, 0, 2, 12, 0, 0);
+    const sameDayIso = new Date(2027, 0, 2, 10, 2, 49).toISOString();
+    const prevDayIso = new Date(2027, 0, 1, 18, 24, 5).toISOString();
+    const prevYearIso = new Date(2026, 11, 30, 9, 5, 1).toISOString();
+    expect(formatTaskShortTime(sameDayIso, refNow)).toBe('10:02');
+    expect(formatTaskShortTime(prevDayIso, refNow)).toBe('01/01 18:24');
+    expect(formatTaskShortTime(prevYearIso, refNow)).toBe('2026/12/30 09:05');
+    expect(formatTaskFullTime(sameDayIso)).toBe('2027/01/02 10:02:49');
   });
 });

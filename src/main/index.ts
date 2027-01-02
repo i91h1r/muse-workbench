@@ -1001,13 +1001,15 @@ if (!gotSingleLock) {
           if (item.status !== 'fulfilled' || !item.value.snapshot) continue;
           const { target, snapshot } = item.value;
           if (snapshot.approval) {
+            projects.desk.reportBrowserApproval(target.accountId, snapshot.approval);
             const file = snapshot.approval.file;
             const notified = uploadPrompts.get(target.tabId);
             if (!target.isViewedNow && (notified === undefined || (file && notified && notified !== file))) {
-              notifyMuseTask(target.accountId, target.tabId, 'Muse 请求上传文件并创建公开链接，点击回到原页查看。', true);
+              notifyMuseTask(target.accountId, target.tabId, 'Muse 请求上传文件并创建公开链接，可在工作台卡片直批或回到原页查看。', true);
               uploadPrompts.set(target.tabId, file);
             }
           } else {
+            projects.desk.reportBrowserApproval(target.accountId, null);
             uploadPrompts.delete(target.tabId);
           }
           const res = museTaskTracker.ingest(target.accountId, snapshot, {

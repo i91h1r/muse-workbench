@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { ArrowRight, Check, Paperclip, X } from 'lucide-react';
 import type { DeskAction, ProjectTask, ProjectView } from '../../../shared/collaboration';
 import { describeTask } from '../../../shared/taskProgress';
+import { formatTaskFullTime, formatTaskShortTime } from '../utils/formatTime';
 import { groupPath, projectError, Sheet } from './ProjectSheets';
 
 type SheetProps = {
@@ -69,10 +70,20 @@ export function WorkflowPanel({ task, versions, select }: {
       {versions.length > 1 && <div className="project-versions">
         {versions.map((v,i) => <div key={v.key} className="flex items-center gap-1.5 shrink-0">
           {i > 0 && <ArrowRight size={13} color="#9895B7" />}
-          <button type="button" aria-current={task.key === v.key} onClick={() => select(v.key)}>
+          <button
+            type="button"
+            aria-current={task.key === v.key}
+            title={`v${v.version} · ${formatTaskFullTime(v.updatedAt)}`}
+            onClick={() => select(v.key)}
+          >
             <strong>v{v.version}</strong>
             {v.parent?.kind === 'revise' ? '返修' : v.parent ? '换号' : ''}
             <span>{v.submission?.account || v.account || (v.pool ? '待分配' : '未指定')}</span>
+            {v.updatedAt && (
+              <time dateTime={v.updatedAt} className="text-[10px] opacity-75 tabular-nums">
+                {formatTaskShortTime(v.updatedAt)}
+              </time>
+            )}
           </button>
         </div>)}
       </div>}
@@ -82,6 +93,11 @@ export function WorkflowPanel({ task, versions, select }: {
         {flow.phase === 'archived' && <Check size={14} className="inline mr-1" />}
         {flow.next && <strong>{next?.submission?.account || flow.target || '等待分配'} · v{flow.next}　</strong>}
         {task.fileChanged || task.fileMissing ? '原验收文件已变更或丢失，请重新核对。原记录为 ' + flow.reason : flow.reason}
+        {flow.at && (
+          <time dateTime={flow.at} className="ml-2 text-[10.5px] opacity-70 tabular-nums whitespace-nowrap">
+            {formatTaskFullTime(flow.at)}
+          </time>
+        )}
         {flow.owner === 'cli' && <p>等待提交任务的助手通过命令行回复。</p>}
       </div>}
       {!!notices.length && <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">

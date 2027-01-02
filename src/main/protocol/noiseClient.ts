@@ -154,58 +154,156 @@ function extractRowsFromDisplay(display: Record<string, unknown> | undefined): A
   return rows;
 }
 
+function extractPayloadVariants(payload: Record<string, unknown> | undefined): Record<string, unknown>[] {
+  if (!payload) return [];
+  const variants: Record<string, unknown>[] = [];
+  for (const key of [
+    'outgoing_media_payload',
+    'connector_payload',
+    'network_payload',
+    'device_payload',
+    'browser_checkout_payload',
+    'shopify_checkout_payload',
+    'stripe_link_checkout_payload',
+  ]) {
+    const sub = asObj(payload[key]);
+    if (sub) variants.push(sub);
+  }
+  for (const [key, val] of Object.entries(payload)) {
+    if (!key.endsWith('_payload')) continue;
+    const sub = asObj(val);
+    if (sub && !variants.includes(sub)) variants.push(sub);
+  }
+  return variants;
+}
+
+function normalizeEpochMs(val: unknown): number | undefined {
+  const num =
+    typeof val === 'number'
+      ? val
+      : typeof val === 'string' && /^\d{10,13}$/.test(val.trim())
+        ? Number(val.trim())
+        : NaN;
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  // 10 位秒级时间戳自动归一化为毫秒
+  return num < 1e11 ? num * 1000 : num;
+}
+
+function formatSentinelExpires(val: unknown): string {
+  if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+    if (val >= 86400 && val % 86400 === 0) return `${val / 86400} 天`;
+    if (val >= 3600 && val % 3600 === 0) return `${val / 3600} 小时`;
+    if (val >= 60) return `${Math.round(val / 60)} 分钟`;
+    return `${val} 秒`;
+  }
+  return sanitizeSentinelText(val, 60);
+}
+
+function collectRawPendingApprovalRecords(raw: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > 5 || node == null) return;
+    if (Array.isArray(node)) {
+      for (const entry of node) {
+        const wrapped = asObj(entry);
+        const rec = asObj(wrapped?.approval) ?? wrapped;
+        if (rec) out.push(rec);
+      }
+      return;
+    }
+    const obj = asObj(node);
+    if (!obj) return;
+    let foundContainer = false;
+    for (const key of ['pending_approvals', 'pending', 'approvals', 'items', 'result', 'data']) {
+      if (obj[key] !== undefined && obj[key] !== null) {
+        foundContainer = true;
+        visit(obj[key], depth + 1);
+      }
+    }
+    if (!foundContainer) {
+      const rec = asObj(obj.approval) ?? obj;
+      if (firstNonEmptyString(rec.approval_id, rec.id)) {
+        out.push(rec);
+      }
+    }
+  };
+  visit(raw, 0);
+  return out;
+}
+
+const FILE_ROW_LABEL_RE =
+  /^(?:file|filename|file\s*name|文件|文件名|檔案|檔名|ファイル|ファイル名|파일|파일명|datei|dateiname|fichier|archivo|arquivo|файл)$/i;
+const SIZE_ROW_LABEL_RE =
+  /^(?:size|file\s*size|大小|尺寸|檔案大小|サイズ|ファイルサイズ|크기|파일\s*크기|größe|groesse|taille|tamaño|tamanho|dimensione|размер)$/i;
+const EXPIRES_ROW_LABEL_RE =
+  /^(?:expires?|expiry|expiration|ttl|有效期|有效期限|到期|有効期限|期限|만료|유효기간|ablauf|gültig|caducidad|expira|validade|scadenza|срок)$/i;
+
 /**
- * 解析 Sentinel GET /approvals 或 approvals.snapshot 中的活跃待审批列表（严格过滤终态、过期与敏感信息）。
+ * 解析 Sentinel GET /approvals 或 approvals.snapshot 中的活跃待审批列表（兼容嵌套包裹、多语言字段与 outgoing_media_payload）。
  */
 export function parseSentinelApprovalsResponse(raw: unknown, nowMs = Date.now()): SentinelApprovalItem[] {
-  const root = asObj(raw);
-  if (!root) return [];
-  const rawList =
-    (Array.isArray(root.pending_approvals) ? root.pending_approvals : null) ??
-    (Array.isArray(root.pending) ? root.pending : null) ??
-    (Array.isArray(root.approvals) ? root.approvals : null) ??
-    (root.approval_id || root.id ? [root] : []);
+  const rawList = collectRawPendingApprovalRecords(raw);
+  if (rawList.length === 0) return [];
 
-  const latestById = new Map<string, { stamp: number; rec: Record<string, unknown> }>();
-  for (const entry of rawList) {
-    const wrapped = asObj(entry);
-    const rec = asObj(wrapped?.approval) ?? wrapped;
-    if (!rec) continue;
+  const latestById = new Map<string, { stamp: number; order: number; rec: Record<string, unknown> }>();
+  let order = 0;
+  for (const rec of rawList) {
     const id = firstNonEmptyString(rec.approval_id, rec.id);
-    if (!id || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) continue;
-    const stamp = typeof rec.requested_at_ms === 'number' && Number.isFinite(rec.requested_at_ms)
-      ? rec.requested_at_ms
-      : 0;
+    if (!id || !/^[^\x00-\x1f\x7f\s]{1,160}$/.test(id)) continue;
+    const stamp = normalizeEpochMs(rec.requested_at_ms) ?? 0;
     const existing = latestById.get(id);
     if (!existing || stamp >= existing.stamp) {
-      latestById.set(id, { stamp, rec });
+      latestById.set(id, { stamp, order: existing ? existing.order : order++, rec });
     }
   }
 
   const out: SentinelApprovalItem[] = [];
-  const ordered = [...latestById.values()].sort((a, b) => a.stamp - b.stamp);
+  const ordered = [...latestById.values()].sort((a, b) => {
+    const aKey = a.stamp > 0 ? a.stamp : Number.MAX_SAFE_INTEGER;
+    const bKey = b.stamp > 0 ? b.stamp : Number.MAX_SAFE_INTEGER;
+    return aKey - bKey || a.order - b.order;
+  });
   for (const { rec } of ordered) {
     const status = firstNonEmptyString(rec.status).toLowerCase();
     if (status && TERMINAL_APPROVAL_STATUSES.has(status)) continue;
     if (!status && (firstNonEmptyString(rec.decision) || rec.decided_at_ms)) continue;
     const expiresAtMs =
-      typeof rec.request_expires_at_ms === 'number'
-        ? rec.request_expires_at_ms
-        : typeof rec.expires_at_ms === 'number'
-          ? rec.expires_at_ms
-          : undefined;
-    if (expiresAtMs !== undefined && expiresAtMs > 0 && expiresAtMs <= nowMs) continue;
+      normalizeEpochMs(rec.request_expires_at_ms) ?? normalizeEpochMs(rec.expires_at_ms);
+    // 仅当服务端明确已过期且超出 5 分钟时钟宽限（或未显式标为 pending）时才在本地过滤
+    if (expiresAtMs !== undefined && expiresAtMs <= nowMs && (status !== 'pending' || nowMs - expiresAtMs > 300_000)) {
+      continue;
+    }
 
     const id = firstNonEmptyString(rec.approval_id, rec.id);
     const display = asObj(rec.display);
     const question = asObj(display?.permission_question) ?? asObj(rec.permission_question);
     const payload = asObj(rec.payload);
+    const variants = extractPayloadVariants(payload);
     const args = asObj(rec.args) ?? asObj(payload?.args);
     const rows = extractRowsFromDisplay(display);
 
     const rowMatch = (re: RegExp) => rows.find((r) => re.test(r.label))?.value ?? '';
+    const variantStr = (...keys: string[]) => {
+      for (const v of variants) {
+        for (const k of keys) {
+          const s = firstNonEmptyString(v[k]);
+          if (s) return s;
+        }
+      }
+      return '';
+    };
+    const variantVal = (...keys: string[]): unknown => {
+      for (const v of variants) {
+        for (const k of keys) {
+          if (v[k] !== undefined && v[k] !== null && v[k] !== '') return v[k];
+        }
+      }
+      return undefined;
+    };
+
     const rawFile = firstNonEmptyString(
-      rowMatch(/^(?:file|filename|file\s*name|文件|文件名|檔案|ファイル)$/i),
+      rowMatch(FILE_ROW_LABEL_RE),
+      variantStr('filename', 'file_name', 'file', 'path', 'name'),
       rec.file,
       rec.filename,
       rec.file_name,
@@ -233,31 +331,35 @@ export function parseSentinelApprovalsResponse(raw: unknown, nowMs = Date.now())
     const rawSummary = firstNonEmptyString(
       display?.purpose_summary,
       display?.short_explanation,
+      display?.rich_explanation,
+      display?.reason,
       rec.purpose_summary,
       rec.short_explanation,
       display?.scope_summary,
       rec.description,
+      rec.reason,
     );
     const rawSize =
-      rowMatch(/^(?:size|file\s*size|大小|尺寸|サイズ)$/i) ||
+      rowMatch(SIZE_ROW_LABEL_RE) ||
+      variantVal('size_bytes', 'file_size', 'size', 'bytes') ||
       rec.size ||
       rec.file_size ||
       rec.bytes ||
       args?.size ||
       payload?.size;
-    const rawExpires = firstNonEmptyString(
-      rowMatch(/^(?:expires?|expiry|ttl|有效期|有效期限|有効期限|到期)$/i),
-      rec.expires,
-      rec.expires_in,
-      rec.expiry,
-      rec.ttl,
-      args?.expires,
-      args?.expires_in,
-    );
+    const rawExpires =
+      rowMatch(EXPIRES_ROW_LABEL_RE) ||
+      variantVal('expires', 'expires_in', 'expiry', 'ttl', 'expires_in_seconds', 'ttl_seconds') ||
+      rec.expires ||
+      rec.expires_in ||
+      rec.expiry ||
+      rec.ttl ||
+      args?.expires ||
+      args?.expires_in;
 
     const extractedFilenameFromText =
       `${rawTitle} ${rawSummary}`.match(
-        /(?:^|[\s「“"'：:])([\p{L}\d_.()-]{1,160}\.(?:mp4|webm|mov|png|jpe?g|webp|wav|mp3|pdf|zip|json|txt))/iu,
+        /(?:^|[\s「“"'：:])([\p{L}\d_.()-]{1,160}\.(?:mp4|webm|mov|mkv|png|jpe?g|webp|avif|gif|wav|mp3|m4a|ogg|flac|aac|pdf|zip|json|txt|srt))/iu,
       )?.[1] ?? '';
 
     const normalizedFileRaw = rawFile
@@ -268,7 +370,8 @@ export function parseSentinelApprovalsResponse(raw: unknown, nowMs = Date.now())
     const summary = sanitizeSentinelText(rawSummary, 220);
     const file = sanitizeSentinelText(normalizedFileRaw, 180) || title;
     const size = formatSentinelSize(rawSize);
-    const expires = sanitizeSentinelText(rawExpires, 60);
+    const expires = formatSentinelExpires(rawExpires);
+    const requestedAtMs = normalizeEpochMs(rec.requested_at_ms);
     const messageRevision =
       typeof rec.message_revision === 'number' || typeof rec.message_revision === 'string'
         ? rec.message_revision
@@ -281,7 +384,7 @@ export function parseSentinelApprovalsResponse(raw: unknown, nowMs = Date.now())
       file,
       size,
       expires,
-      ...(typeof rec.requested_at_ms === 'number' ? { requestedAtMs: rec.requested_at_ms } : {}),
+      ...(requestedAtMs !== undefined ? { requestedAtMs } : {}),
       ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
       ...(messageRevision !== undefined ? { messageRevision } : {}),
       decisionOptions: parseSentinelDecisionOptions(rec),
@@ -2131,7 +2234,14 @@ export class HatchNoiseClient {
           for (const h of entry.headers) {
             if (h.key) headers[h.key.toLowerCase()] = h.value;
           }
-          return { status: entry.status ?? 0, body: Buffer.concat(entry.body), headers };
+          const rawBody: Buffer = Buffer.concat(entry.body);
+          let decodedBody: Buffer = rawBody;
+          try {
+            decodedBody = decodeHttpBody(rawBody, headers['content-encoding']);
+          } catch {
+            decodedBody = rawBody;
+          }
+          return { status: entry.status ?? 0, body: decodedBody, headers };
         }
         if (this.closed) {
           throw this.disconnectError ?? new MuseProtocolError(`Noise 隧道已断开 (${reqPath})`);
@@ -2308,19 +2418,32 @@ export class HatchNoiseClient {
   }
 
   /**
+   * 通过 Sentinel 服务（SERVICE_SENTINEL = 1）查询当前待人工确认的审批列表，并明确区分「权威为空」与「查询失败/超时」。
+   */
+  async listPendingApprovalsResult(
+    timeoutMs = 15_000,
+  ): Promise<{ ok: true; items: SentinelApprovalItem[] } | { ok: false; status?: number; error: string }> {
+    if (this.closed) return { ok: false, error: 'Noise 通道已关闭' };
+    try {
+      const res = await this.request('GET', '/approvals', undefined, timeoutMs, SERVICE_SENTINEL);
+      if (res.status !== 200) {
+        return { ok: false, status: res.status, error: `HTTP ${res.status}` };
+      }
+      const rawText = res.body.toString('utf8').trim();
+      const parsed: unknown = rawText ? JSON.parse(rawText) : {};
+      return { ok: true, items: parseSentinelApprovalsResponse(parsed) };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  /**
    * 通过 Sentinel 服务（SERVICE_SENTINEL = 1）查询当前待人工确认的审批列表。
    * Sentinel 为独立可选服务，404/501/503 或超时绝不影响主聊天隧道。
    */
-  async listPendingApprovals(timeoutMs = 8_000): Promise<SentinelApprovalItem[]> {
-    if (this.closed) return [];
-    try {
-      const res = await this.request('GET', '/approvals', undefined, timeoutMs, SERVICE_SENTINEL);
-      if (res.status !== 200) return [];
-      const parsed = safeParseJsonObject(res.body, 'egress.approvals');
-      return parseSentinelApprovalsResponse(parsed);
-    } catch {
-      return [];
-    }
+  async listPendingApprovals(timeoutMs = 15_000): Promise<SentinelApprovalItem[]> {
+    const res = await this.listPendingApprovalsResult(timeoutMs);
+    return res.ok ? res.items : [];
   }
 
   /**
@@ -2336,7 +2459,7 @@ export class HatchNoiseClient {
     timeoutMs = 15_000,
   ): Promise<{ ok: boolean; status: number }> {
     const cleanId = approvalId.trim();
-    if (!cleanId || !/^[A-Za-z0-9._:-]{1,128}$/.test(cleanId)) {
+    if (!cleanId || !/^[^\x00-\x1f\x7f\s]{1,160}$/.test(cleanId)) {
       throw new MuseProtocolError('无效的审批编号');
     }
     const availableKinds = (opts?.decisionOptions ?? []).map((o) => o.kind);
