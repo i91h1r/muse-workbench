@@ -5,7 +5,7 @@ import { compareAccountNamesNaturally } from '../../shared/accountNaming';
 import type { MemberState } from '../../shared/collaboration';
 import { IPC_CHANNELS } from '../../shared/ipc';
 import { formatShortNodeName } from '../../shared/nodeDisplay';
-import type { MuseAutoLoginStartInput } from '../../shared/museBatchImport';
+import { normalizeBase32Secret, type MuseAutoLoginStartInput } from '../../shared/museBatchImport';
 import type {
   AccountPoolMemberStatus,
   GlobalAccountPoolPatch,
@@ -631,12 +631,27 @@ export function registerIpcHandlers(ctx: MainHandlerContext): void {
       return { ok: false, reason: 'error' as const, errorMessage: '无效的导入参数' };
     }
     const raw = input as Record<string, unknown>;
-    if (
-      typeof raw.accountName !== 'string' ||
-      typeof raw.email !== 'string' ||
-      typeof raw.inboxUrl !== 'string'
-    ) {
-      return { ok: false, reason: 'error' as const, errorMessage: '缺少账号名、邮箱或收件箱链接' };
+    if (typeof raw.accountName !== 'string' || typeof raw.email !== 'string') {
+      return { ok: false, reason: 'error' as const, errorMessage: '缺少账号名或邮箱' };
+    }
+    const inboxUrl =
+      typeof raw.inboxUrl === 'string' && raw.inboxUrl.trim()
+        ? raw.inboxUrl.trim().slice(0, 2048)
+        : undefined;
+    const password =
+      typeof raw.password === 'string' && raw.password.length > 0
+        ? raw.password.slice(0, 256)
+        : undefined;
+    const totpSecret =
+      typeof raw.totpSecret === 'string' && raw.totpSecret.trim()
+        ? (normalizeBase32Secret(raw.totpSecret.slice(0, 256)) ?? undefined)
+        : undefined;
+    if (!inboxUrl && !(password && totpSecret)) {
+      return {
+        ok: false,
+        reason: 'missing-inbox' as const,
+        errorMessage: '缺少收件箱链接，或密码与 2FA 密钥',
+      };
     }
     const importKey =
       typeof raw.importKey === 'string' && /^[0-9a-f]{32}$/i.test(raw.importKey)
@@ -652,7 +667,9 @@ export function registerIpcHandlers(ctx: MainHandlerContext): void {
       accountName: raw.accountName.slice(0, 80),
       groupName: typeof raw.groupName === 'string' ? raw.groupName.slice(0, 60) : undefined,
       email: raw.email.slice(0, 254),
-      inboxUrl: raw.inboxUrl.slice(0, 2048),
+      ...(inboxUrl ? { inboxUrl } : {}),
+      ...(password ? { password } : {}),
+      ...(totpSecret ? { totpSecret } : {}),
       importKey,
       nodeKeywordFilter: typeof raw.nodeKeywordFilter === 'string' ? raw.nodeKeywordFilter.slice(0, 80) : undefined,
       proxyMode: raw.proxyMode === 'system' ? 'system' : 'node',

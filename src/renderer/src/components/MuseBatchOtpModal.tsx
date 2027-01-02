@@ -41,7 +41,9 @@ interface OtpRow {
   id: string;
   line: number;
   email: string;
-  inboxUrl: string;
+  inboxUrl?: string;
+  password?: string;
+  totpSecret?: string;
   importKey: string;
   accountName: string;
   targetAccountId?: string;
@@ -61,13 +63,26 @@ interface OtpRow {
 const PHASE_LABELS: Record<MuseAutoLoginEvent['phase'], string> = {
   opening: '正在打开 muse.ai 登录页...',
   'reading-baseline': '读取收件箱历史基线...',
-  'submitting-email': '输入邮箱并请求验证码...',
+  'submitting-email': '输入邮箱继续登录...',
+  'submitting-password': '正在输入密码登录...',
   'polling-code': '轮询收件箱等待 6 位新验证码...',
   'submitting-code': '已收到验证码，正在提交登录...',
+  'submitting-2fa': '正在离线生成并提交 2FA 动态码...',
   'needs-human': '触发人机验证，请点「打开窗口」完成',
   'signed-in': '登录成功，已自动解除冷却并刷新额度',
   'window-closed': '验证窗口已关闭',
 };
+
+function formatLoginModeBadge(item: {
+  inboxUrl?: string;
+  password?: string;
+  totpSecret?: string;
+}): string {
+  if (item.password && item.totpSecret) return '密码+2FA';
+  if (item.password && item.inboxUrl) return '密码+接码';
+  if (item.totpSecret && item.inboxUrl) return '接码+2FA';
+  return '邮箱接码';
+}
 
 const MATCH_REASON_BADGE: Record<OtpBatchMatchReason, string> = {
   'explicit-slot': '指定编号覆盖',
@@ -78,14 +93,14 @@ const MATCH_REASON_BADGE: Record<OtpBatchMatchReason, string> = {
   'create-new': '新增/补位',
 };
 
-const PLACEHOLDER_BATCH = `# 直接粘贴即可，自动识别分隔符（| / ---- / 空格）并过滤教程/标题/邀请码行
-# 支持 xingxuan / tempmail.plus / redeem.acalms.com / code.yich9.com / XMmail HTTP
-# 也支持行首指定编号覆盖：Muse-05 | 邮箱 | 收件箱链接
-user01@example.com----https://xingxuan.si/a/user01@example.com
+const PLACEHOLDER_BATCH = `# 直接粘贴即可，自动识别分隔符（| / ---- / ----- / 空格）并过滤教程/标题/邀请码行
+# 支持「邮箱 + 密码 + 2FA（2fa.show / otpauth / Base32 密钥）」离线算码，以及各类临时邮箱接码
+# 也支持行首指定编号覆盖：Muse-05 | 邮箱 | 密码 | 2FA 或收件箱链接
+user01@merepost.com-----YourPass#2026----https://2fa.show/2fa/JBSWY3DPEHPK3PXP
 Muse-05 | user05@fexpost.com | https://tempmail.plus/`;
 
-const PLACEHOLDER_LOCKED = `# 粘贴要登录到该槽位的 1 条邮箱与临时收件箱 HTTPS 链接
-user05@example.com | https://generator.email/user05@example.com`;
+const PLACEHOLDER_LOCKED = `# 粘贴要登录到该槽位的 1 条「邮箱 + 密码 + 2FA」或「邮箱 + 收件箱链接」
+user05@merepost.com-----YourPass#2026----https://2fa.show/2fa/JBSWY3DPEHPK3PXP`;
 
 function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -439,6 +454,8 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
           groupName: groupName.trim() || '默认分组',
           email: row.email,
           inboxUrl: row.inboxUrl,
+          password: row.password,
+          totpSecret: row.totpSecret,
           importKey: row.importKey,
           proxyMode,
           nodeKeywordFilter: proxyMode === 'node' ? nodeFilter.trim() || undefined : undefined,
@@ -538,6 +555,8 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
           line: item.line,
           email: item.email,
           inboxUrl: item.inboxUrl,
+          password: item.password,
+          totpSecret: item.totpSecret,
           importKey,
           accountName: target.accountName,
           targetAccountId: target.action === 'overwrite' ? target.targetAccountId : undefined,
@@ -647,13 +666,13 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
             <div>
               <h2 className="font-display text-[17px] font-bold text-[#1A1B2E]">
                 {lockedTargetAccount
-                  ? `原地 OTP 重登 / 换号 · ${lockedTargetAccount.name}`
-                  : '邮箱 OTP 批量自动导入与覆盖重登'}
+                  ? `原地自动重登 / 换号 · ${lockedTargetAccount.name}`
+                  : '账号批量自动导入与覆盖重登'}
               </h2>
               <p className="text-[11px] text-[#5D627E]">
                 {lockedTargetAccount
-                  ? '保留原编号、绑定节点、全局池与所有项目授权，登完自动解除冷却并刷新周额度'
-                  : '失效同邮箱自动识别原地重登，支持「编号 | 邮箱 | 收件箱」定点覆盖，收件箱仅驻留内存'}
+                  ? '支持邮箱接码与「邮箱+密码+2FA」本地离线算码，保留原编号、节点与项目授权'
+                  : '支持邮箱接码与「邮箱+密码+2FA」本地离线算码，密码与密钥仅驻留内存不落盘'}
               </p>
             </div>
           </div>
@@ -673,7 +692,7 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-bold text-[#1A1B2E]">
-                    {lockedTargetAccount ? '输入该槽位的邮箱与收件箱链接' : '账号清单（每行一条）'}
+                    {lockedTargetAccount ? '输入该槽位的账号登录凭据' : '账号清单（每行一条）'}
                   </span>
                   {!lockedTargetAccount && (
                     <>
@@ -707,8 +726,8 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
                   <span className="font-bold text-[#0E7D67] tabular-nums">
                     {lockedTargetAccount
                       ? activeItems.length > 0
-                        ? `将原地覆盖登录到 ${lockedTargetAccount.name}`
-                        : '请粘贴 1 条「邮箱 | 收件箱链接」'
+                        ? `将原地覆盖登录到 ${lockedTargetAccount.name}（${formatLoginModeBadge(activeItems[0]!)}）`
+                        : '请粘贴 1 条「邮箱 + 密码 + 2FA」或「邮箱 | 收件箱链接」'
                       : `已识别 ${activeItems.length} 条${
                           activeItems.length > 0
                             ? `（原地覆盖 ${previewStats.overwrite} · 新增/补位 ${previewStats.create}${
@@ -730,7 +749,7 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
                           .map((err) => `第 ${err.line} 行：${OTP_PARSE_REASON_LABELS[err.reason]}`)
                           .join('\n')}
                       >
-                        跳过 {missingInboxErrors.length} 条无接码链接
+                        跳过 {missingInboxErrors.length} 条缺少接码/2FA
                       </span>
                     )}
                     {hardParseErrors.length > 0 && (
@@ -789,6 +808,9 @@ export const MuseBatchOtpModal: React.FC<MuseBatchOtpModalProps> = ({
                               }`}
                             >
                               {MATCH_REASON_BADGE[planItem.matchReason]}
+                            </span>
+                            <span className="px-1.5 py-[0.5px] rounded-full text-[10px] font-bold shrink-0 bg-[#EFEBFD] text-[#594AE0]">
+                              {formatLoginModeBadge(src)}
                             </span>
                             <span className="font-mono text-[#5D627E] truncate">
                               {maskEmail(src.email)}

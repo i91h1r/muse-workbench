@@ -1,7 +1,10 @@
 /**
- * Batch Muse account email-OTP import parser and retry helpers.
- * Supports one account per line: `email | https://inbox-url`
- * Tolerates `----`, tabs, commas, semicolons, runs of spaces, blank lines, and `#`/`//` comments.
+ * Batch Muse account auto-login import parser and retry helpers.
+ * Supports one account per line:
+ * - `email | https://inbox-url`
+ * - `email | password | https://inbox-url`
+ * - `email-----password----https://2fa.show/2fa/<BASE32_SECRET>` (or raw Base32 / otpauth://)
+ * Tolerates `----`, `-----`, tabs, commas, semicolons, runs of spaces, blank lines, and `#`/`//` comments.
  */
 
 import { allocateNextAccountNumbers, formatSlotNumber } from './accountNaming';
@@ -12,8 +15,12 @@ export interface MuseBatchOtpItem {
   /** Optional explicit slot/account hint (e.g. "Muse-05" or "05") for in-place overwrite. */
   targetHint?: string;
   email: string;
-  /** HTTPS URL of the web inbox receiving Muse/Meta login verification codes. */
-  inboxUrl: string;
+  /** HTTPS URL of the web inbox receiving Muse/Meta login verification codes (optional when password + 2FA are supplied). */
+  inboxUrl?: string;
+  /** Optional login password (kept strictly in memory during login; never persisted or logged). */
+  password?: string;
+  /** Optional normalized Base32 TOTP 2FA secret (computed locally via RFC 6238; never persisted or sent to third-party sites). */
+  totpSecret?: string;
 }
 
 export interface MuseBatchOtpParseError {
@@ -24,6 +31,11 @@ export interface MuseBatchOtpParseError {
 export type MuseAutoLoginFailure =
   | 'no-email-field'
   | 'email-rejected'
+  | 'missing-password'
+  | 'password-rejected'
+  | 'missing-totp'
+  | 'totp-rejected'
+  | 'missing-inbox'
   | 'no-code-field'
   | 'inbox-unreachable'
   | 'code-timeout'
@@ -44,7 +56,9 @@ export interface MuseAutoLoginStartInput {
   accountName: string;
   groupName?: string;
   email: string;
-  inboxUrl: string;
+  inboxUrl?: string;
+  password?: string;
+  totpSecret?: string;
   importKey?: string;
   nodeKeywordFilter?: string;
   proxyMode?: 'node' | 'system';
@@ -65,20 +79,124 @@ export interface MuseAutoLoginResult {
 export interface MuseAutoLoginEvent {
   clientRequestId?: string;
   accountId: string;
-  phase: 'opening' | 'reading-baseline' | 'submitting-email' | 'polling-code' | 'submitting-code' | 'needs-human' | 'signed-in' | 'window-closed';
+  phase:
+    | 'opening'
+    | 'reading-baseline'
+    | 'submitting-email'
+    | 'submitting-password'
+    | 'polling-code'
+    | 'submitting-code'
+    | 'submitting-2fa'
+    | 'needs-human'
+    | 'signed-in'
+    | 'window-closed';
   signedIn?: boolean;
   windowClosed?: boolean;
 }
 
 const EMAIL_RE = /^[^\s@|]+@[^\s@|]+\.[^\s@|]+$/;
-// 匹配 URL，但遇到 3 个及以上连续连字符（---- 卡密分隔符）、竖线、空白、中文括号/全角标点即停止，
+// 匹配 http(s):// 与 otpauth:// URL，遇到 3 个及以上连续连字符（----/----- 卡密分隔符）、竖线、空白、中文括号/全角标点即停止，
 // 同时保留 URL 路径中的合法双连字符（如 /my--inbox/delta）
-const URL_TOKEN_RE = /https?:\/\/(?:(?!-{3,})[^\s|,，;；【】（）「」<>])+/gi;
+const URL_TOKEN_RE = /(?:https?|otpauth):\/\/(?:(?!-{3,})[^\s|,，;；【】（）「」<>])+/gi;
+const STRUCTURED_DELIM_TEST_RE = /\||-{3,}|\t/;
+const STRUCTURED_SPLIT_RE = /\s*(?:\||-{3,}|\t)\s*/;
 const SEP_SPLIT_RE = /\s*(?:\||-{2,}|\t|,|，|；|;)\s*|\s+/;
 const EMAIL_LABEL_PREFIX_RE = /^(?:账号|帳號|邮箱|郵箱|卡密|account|email|mail|user(?:name)?)\s*[:：=]\s*/i;
-const IGNORED_HINT_LABEL_RE = /^(?:账号|帳號|邮箱|郵箱|卡密|验证码网址|驗證碼網址|接码网址|接碼網址|收件箱|account|email|mail|url|link)$/i;
+const PASSWORD_LABEL_PREFIX_RE = /^(?:密码|密碼|口令|password|pass|pwd)\s*[:：=]\s*/i;
+const TOTP_LABEL_PREFIX_RE = /^(?:2fa|totp|otp|双重验证|雙重驗證|两步验证|兩步驗證|验证器|驗證器|密钥|密鑰|secret|key)\s*[:：=]\s*/i;
+const IGNORED_HINT_LABEL_RE =
+  /^(?:账号|帳號|邮箱|郵箱|卡密|密码|密碼|验证码网址|驗證碼網址|接码网址|接碼網址|收件箱|2fa|totp|account|email|mail|password|url|link)$/i;
 const NON_INBOX_HOST_RE = /^(?:[\w-]+\.)*(?:muse\.ai|meta\.com|facebook\.com|instagram\.com)$/i;
 const TWO_FA_PATH_RE = /^\/2fa(?:\/|$)/i;
+const TWO_FA_HOST_RE = /^(?:[\w-]+\.)*2fa\.[a-z0-9-]+$/i;
+const ASCII_PASSWORD_RE = /^[\x21-\x7e]{4,128}$/;
+
+/** TempMail.Plus 官方支持的收件箱域名，遇到此类域名带密码+2FA 时自动补全默认接码地址作为兜底 */
+export const TEMPMAIL_PLUS_DOMAINS: ReadonlySet<string> = new Set([
+  'mailto.plus',
+  'fexpost.com',
+  'fexbox.org',
+  'fextemp.com',
+  'fexbox.ru',
+  'mailbox.in.ua',
+  'rover.info',
+  'chitthi.in',
+  'any.pink',
+  'merepost.com',
+]);
+
+export function inferDefaultInboxUrlForEmail(email: string): string | undefined {
+  const at = email.lastIndexOf('@');
+  if (at <= 0) return undefined;
+  const domain = email.slice(at + 1).trim().toLowerCase();
+  if (TEMPMAIL_PLUS_DOMAINS.has(domain)) {
+    return 'https://tempmail.plus/';
+  }
+  return undefined;
+}
+
+/** 校验并规范化 Base32 TOTP 密钥（去空格/单连字符并转大写，要求至少 16 位有效 Base32 字符） */
+export function normalizeBase32Secret(raw: string): string | null {
+  const cleaned = raw.trim().replace(/[\s-]+/g, '').toUpperCase();
+  if (!/^[A-Z2-7]{16,128}=*$/.test(cleaned)) return null;
+  const unpadded = cleaned.replace(/=+$/, '');
+  if (unpadded.length < 16 || unpadded.length > 128) return null;
+  return unpadded;
+}
+
+/** 从 2FA 链接（如 https://2fa.show/2fa/<SECRET>、2fa.live、otpauth://totp/...）提取本地 TOTP 密钥 */
+export function extractTotpSecretFromUrl(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol === 'otpauth:') {
+    const secret = parsed.searchParams.get('secret');
+    return secret ? normalizeBase32Secret(secret) : null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+
+  const querySecret = parsed.searchParams.get('secret') ?? (TWO_FA_HOST_RE.test(parsed.hostname) ? parsed.searchParams.get('key') : null);
+  if (querySecret) {
+    const norm = normalizeBase32Secret(querySecret);
+    if (norm) return norm;
+  }
+
+  const pathMatch = /^\/(?:2fa|tok|totp|otp|code)\/([^/?#\s]+)\/?$/i.exec(parsed.pathname);
+  if (pathMatch?.[1]) {
+    const norm = normalizeBase32Secret(decodeURIComponent(pathMatch[1]));
+    if (norm) return norm;
+  }
+
+  if (TWO_FA_HOST_RE.test(parsed.hostname)) {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    const lastSeg = segments[segments.length - 1];
+    if (lastSeg) {
+      const norm = normalizeBase32Secret(decodeURIComponent(lastSeg));
+      if (norm) return norm;
+    }
+  }
+
+  return null;
+}
+
+/** 识别单独列出的原始 Base32 2FA 密钥（支持 4 位空格/单连字符分组，避免把普通大小写混合密码误判为密钥） */
+export function extractRawTotpSecret(token: string, allowLowercase: boolean = false): string | null {
+  const explicit = TOTP_LABEL_PREFIX_RE.test(token);
+  const body = token.replace(TOTP_LABEL_PREFIX_RE, '').trim();
+  if (!body || /https?:|otpauth:|@/.test(body)) return null;
+  if (!explicit) {
+    // 未显式标注 2FA 时，仅接受全大写（或显式允许全小写）的纯 Base32 字符与空格/单连字符
+    const compact = body.replace(/[\s-]+/g, '');
+    const isAllUpper = /^[A-Z2-7]{16,128}=*$/.test(compact);
+    const isAllLower = allowLowercase && /^[a-z2-7]{16,128}=*$/.test(compact);
+    if (!isAllUpper && !isAllLower) return null;
+  }
+  return normalizeBase32Secret(body);
+}
 
 function isPrivateOrLoopbackHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -157,8 +275,11 @@ export function isXmmailApiUrl(rawUrl: string): boolean {
 function isNonInboxReferenceUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'otpauth:') return true;
     if (NON_INBOX_HOST_RE.test(parsed.hostname)) return true;
     if (TWO_FA_PATH_RE.test(parsed.pathname)) return true;
+    if (TWO_FA_HOST_RE.test(parsed.hostname)) return true;
+    if (extractTotpSecretFromUrl(rawUrl)) return true;
     return false;
   } catch {
     return false;
@@ -180,46 +301,118 @@ export function parseMuseBatchOtp(text: string): {
     const trimmed = raw.replace(/^\uFEFF/, '').trim();
     if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return;
 
-    // 扫描整行所有 URL，跳过教程中常提到的 muse.ai / meta.com / 2fa 页面，选取真正的接码收件箱 URL
+    // 扫描整行所有 URL（包含 https:// 与 otpauth://），先提取 2FA 密钥和真正接码收件箱 URL，
+    // 同时用占位符保留各列先后顺序，避免密码里的标点或 URL 里的双连字符被误切分
     const urlMatches = [...trimmed.matchAll(URL_TOKEN_RE)];
-    let chosenMatch: RegExpExecArray | undefined;
     let rawUrl: string | undefined;
-    for (const m of urlMatches) {
-      const cleaned = m[0].replace(/[-–—.,，;；:：！?？]+$/, '').replace(/(?<!#)!+$/, '');
-      if (!isNonInboxReferenceUrl(cleaned)) {
-        chosenMatch = m;
-        rawUrl = cleaned;
-        break;
-      }
-    }
+    let rawUrlIdx = -1;
+    let totpSecret: string | undefined;
+    let totpUrlIdx = -1;
 
-    // 剥离行内所有 URL 后再提取邮箱，避免教程文本干扰
-    let withoutUrls = trimmed;
+    urlMatches.forEach((m, idx) => {
+      const cleaned = m[0].replace(/[-–—.,，;；:：！?？]+$/, '').replace(/(?<!#)!+$/, '');
+      if (!totpSecret) {
+        const fromUrl = extractTotpSecretFromUrl(cleaned);
+        if (fromUrl) {
+          totpSecret = fromUrl;
+          totpUrlIdx = idx;
+          return;
+        }
+      }
+      if (!rawUrl && !isNonInboxReferenceUrl(cleaned)) {
+        rawUrl = cleaned;
+        rawUrlIdx = idx;
+      }
+    });
+
+    let maskedLine = trimmed;
     for (let i = urlMatches.length - 1; i >= 0; i--) {
       const m = urlMatches[i]!;
       const start = m.index ?? 0;
-      withoutUrls = `${withoutUrls.slice(0, start)} ${withoutUrls.slice(start + m[0].length)}`;
+      maskedLine = `${maskedLine.slice(0, start)} __MUSE_URL_${i}__ ${maskedLine.slice(start + m[0].length)}`;
     }
-    const rawParts = withoutUrls.split(SEP_SPLIT_RE).filter(Boolean);
+
+    const useStructuredSplit = STRUCTURED_DELIM_TEST_RE.test(maskedLine);
+    const columns = (useStructuredSplit
+      ? maskedLine.split(STRUCTURED_SPLIT_RE)
+      : maskedLine.split(SEP_SPLIT_RE)
+    )
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const urlPlaceholderRe = /__MUSE_URL_(\d+)__/g;
     let emailIdx = -1;
     let email: string | undefined;
-    for (let i = 0; i < rawParts.length; i++) {
-      const stripped = rawParts[i]!.replace(EMAIL_LABEL_PREFIX_RE, '').trim();
-      if (EMAIL_RE.test(stripped) && !/^https?:/i.test(stripped)) {
-        emailIdx = i;
-        email = stripped;
-        break;
+    let inboxColIdx = -1;
+    let totpColIdx = -1;
+
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i]!;
+      for (const um of col.matchAll(urlPlaceholderRe)) {
+        const uIdx = Number(um[1]);
+        if (uIdx === rawUrlIdx && inboxColIdx < 0) inboxColIdx = i;
+        if (uIdx === totpUrlIdx && totpColIdx < 0) totpColIdx = i;
+      }
+      if (emailIdx < 0 && !col.includes('__MUSE_URL_')) {
+        const stripped = col.replace(EMAIL_LABEL_PREFIX_RE, '').trim();
+        if (EMAIL_RE.test(stripped) && !/^https?:/i.test(stripped)) {
+          emailIdx = i;
+          email = stripped;
+        }
       }
     }
 
-    // 纯标题、分割线、教程说明或邀请码行（既无邮箱也无有效接码链接）：静默跳过，不刷红错
-    if (!email && !rawUrl) {
+    // 若未从 URL 提取到 2FA 密钥，检查邮箱之后的各列是否有原始 Base32 密钥（支持 4 位空格分组与 `2FA:` 前缀）
+    if (emailIdx >= 0 && !totpSecret) {
+      for (let i = emailIdx + 1; i < columns.length; i++) {
+        if (i === inboxColIdx) continue;
+        const col = columns[i]!;
+        if (col.includes('__MUSE_URL_')) continue;
+        const rawSecret = extractRawTotpSecret(col, i >= emailIdx + 2);
+        if (rawSecret) {
+          totpSecret = rawSecret;
+          totpColIdx = i;
+          break;
+        }
+      }
+    }
+
+    // 提取密码列：支持显式 `密码:` 前缀，或在邮箱之后的列中提取合法 ASCII 密码（位于收件箱之前，或同行带 2FA 时）
+    let password: string | undefined;
+    if (emailIdx >= 0) {
+      for (let i = emailIdx + 1; i < columns.length; i++) {
+        if (i === inboxColIdx || i === totpColIdx) continue;
+        const col = columns[i]!;
+        if (col.includes('__MUSE_URL_')) continue;
+        const hasPassLabel = PASSWORD_LABEL_PREFIX_RE.test(col);
+        const candidate = hasPassLabel ? col.replace(PASSWORD_LABEL_PREFIX_RE, '').trim() : col;
+        if (!candidate || IGNORED_HINT_LABEL_RE.test(candidate)) continue;
+        // 避免把收件箱后面的 6 位邀请码（如 email----url----80CJ65----【教程】）误判为密码
+        const positionedAsPassword =
+          hasPassLabel ||
+          Boolean(totpSecret) ||
+          (inboxColIdx >= 0 && i < inboxColIdx);
+        if (!positionedAsPassword) continue;
+        if (ASCII_PASSWORD_RE.test(candidate) && !EMAIL_RE.test(candidate)) {
+          password = candidate;
+          break;
+        }
+      }
+    }
+
+    // 纯标题、分割线、教程说明或邀请码行（既无邮箱也无有效接码链接/2FA）：静默跳过，不刷红错
+    if (!email && !rawUrl && !totpSecret) {
       skippedProseLines += 1;
       return;
     }
 
     // 仅有教程链接（如“2.提取验证码方式：把邮箱账户输入到网站里提取验证码 https://code.yich9.com/”）且不含邮箱、不含分隔符：视作说明行跳过
-    if (!email && rawUrl && !/[|]|-{2,}|\t/.test(trimmed) && /教程|说明|提取|输入|打开|步骤|情况|通用要求|Q群/i.test(trimmed)) {
+    if (
+      !email &&
+      rawUrl &&
+      !/[|]|-{2,}|\t/.test(trimmed) &&
+      /教程|说明|提取|输入|打开|步骤|情况|通用要求|Q群/i.test(trimmed)
+    ) {
       skippedProseLines += 1;
       return;
     }
@@ -228,20 +421,30 @@ export function parseMuseBatchOtp(text: string): {
       errors.push({ line, reason: 'bad-email' });
       return;
     }
-    if (!rawUrl || !chosenMatch) {
-      errors.push({ line, reason: 'missing-inbox' });
-      return;
+
+    let validatedInboxUrl: string | undefined;
+    if (rawUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        errors.push({ line, reason: 'bad-url' });
+        return;
+      }
+      if (!isSafePublicInboxUrl(parsed.toString())) {
+        errors.push({ line, reason: 'bad-url' });
+        return;
+      }
+      validatedInboxUrl = parsed.toString();
+    } else if (totpSecret) {
+      // 带有 2FA 且属于 TempMail.Plus 域名时（如 merepost.com / mailto.plus / fexpost.com），
+      // 自动补全默认接码地址作为兜底，万一 Meta 额外要求邮箱验证码也能无感通过
+      validatedInboxUrl = inferDefaultInboxUrlForEmail(email);
     }
 
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      errors.push({ line, reason: 'bad-url' });
-      return;
-    }
-    if (!isSafePublicInboxUrl(parsed.toString())) {
-      errors.push({ line, reason: 'bad-url' });
+    // 必须具备「收件箱接码链接」或「密码 + 2FA 密钥」之一，避免只有邮箱/只有密码的残缺行误入
+    if (!validatedInboxUrl && !(password && totpSecret)) {
+      errors.push({ line, reason: 'missing-inbox' });
       return;
     }
 
@@ -252,11 +455,12 @@ export function parseMuseBatchOtp(text: string): {
     }
     seen.add(key);
 
-    // Optional explicit target slot hint before the email column (e.g. "Muse-05 | email | url" or "05 | email | url")
+    // Optional explicit target slot hint before the email column (e.g. "Muse-05 | email | url" or "05 | email | pass | 2fa")
     let targetHint: string | undefined;
     if (emailIdx > 0) {
-      const candidate = rawParts
+      const candidate = columns
         .slice(0, emailIdx)
+        .filter((part) => !part.includes('__MUSE_URL_'))
         .join(' ')
         .replace(/^[\[\(（#]+|[\]\)）:：]+$/g, '')
         .trim();
@@ -270,10 +474,45 @@ export function parseMuseBatchOtp(text: string): {
       }
     }
 
-    items.push({ line, ...(targetHint ? { targetHint } : {}), email, inboxUrl: parsed.toString() });
+    items.push({
+      line,
+      ...(targetHint ? { targetHint } : {}),
+      email,
+      ...(validatedInboxUrl ? { inboxUrl: validatedInboxUrl } : {}),
+      ...(password ? { password } : {}),
+      ...(totpSecret ? { totpSecret } : {}),
+    });
   });
 
   return { items, errors, skippedProseLines };
+}
+
+const TOTP_STEP_RE =
+  /(?:身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|双重验证|雙重驗證|两步验证|兩步驗證|双因素|雙因素|authenticator(?:\s+app)?|authentication\s+app|two[- ]factor|2[- ]factor|two[- ]step|two_step_verification|2fa\b|totp\b|security\s+app|code\s+generator|login\s+code\s+from\s+(?:your|the)|認証アプリ|二段階認証|二要素認証|인증\s*앱|2단계\s*인증|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
+const TOTP_STRONG_RE =
+  /(?:身份验证器|身份驗證器|验证器应用|驗證器應用|验证应用|驗證應用|authenticator|authentication\s+app|two_step_verification|code\s+generator|認証アプリ|인증\s*앱|authentifizierungs[- ]?app|application\s+d['’]authentification|aplicaci[oó]n\s+de\s+autenticaci[oó]n|app\s+de\s+autentica[cç][aã]o|app\s+di\s+autenticazione|приложение\s+аутентификации)/i;
+const EMAIL_STEP_RE =
+  /(?:(?:发送|發送|已发送|已發送|查看|检查|檢查).{0,24}(?:邮箱|郵箱|电子邮件|電子郵件)|(?:邮箱|郵箱).{0,16}(?:验证码|驗證碼|安全码|安全碼|代码|代碼)|check\s+your\s+email|sent\s+(?:a\s+code\s+)?to\s+[^\s@]+@|email\s+(?:verification\s+)?code|enter\s+the\s+code\s+we\s+sent\s+to\s+your\s+email|メール(?:に送信|を確認)|이메일(?:로\s*전송|을\s*확인)|e-?mail.{0,24}(?:code|gesendet|envoy[ée]|enviado|inviato)|код.{0,20}почт)/i;
+
+/**
+ * 判断当前 6 位验证码页面要求的是「2FA 验证器动态码」还是「邮箱验证码」（支持 11 种常见页面语言）。
+ */
+export function classifyVerificationStep(
+  pageText: string,
+  caps: { hasTotpSecret: boolean; hasInboxUrl: boolean; passwordSubmitted?: boolean },
+): 'totp' | 'email' {
+  const isTotp = TOTP_STEP_RE.test(pageText);
+  const isEmail = EMAIL_STEP_RE.test(pageText);
+  if (isTotp && !isEmail) return 'totp';
+  if (isEmail && !isTotp) return 'email';
+  if (isTotp && isEmail) {
+    if (TOTP_STRONG_RE.test(pageText)) return 'totp';
+    if (caps.passwordSubmitted && caps.hasTotpSecret) return 'totp';
+    return 'email';
+  }
+  if (caps.hasTotpSecret && !caps.hasInboxUrl) return 'totp';
+  if (caps.hasTotpSecret && caps.passwordSubmitted) return 'totp';
+  return 'email';
 }
 
 /** Masked email (`abc***@example.com`) for logs and UI rows. */
@@ -428,6 +667,11 @@ export async function museOtpImportKey(email: string): Promise<string> {
 export const OTP_FAILURE_LABELS: Record<MuseAutoLoginFailure | 'window-closed', string> = {
   'no-email-field': '登录页未出现邮箱输入框',
   'email-rejected': 'Muse 未接受该邮箱地址',
+  'missing-password': '该账号需要密码登录，但导入行未提供密码',
+  'password-rejected': '邮箱或密码不正确',
+  'missing-totp': '该账号开启了 2FA 验证器，但导入行未提供 2FA 密钥',
+  'totp-rejected': '2FA 动态验证码被拒绝，请检查密钥或本机时钟',
+  'missing-inbox': '该账号需要邮箱验证码，但导入行未提供收件箱链接',
   'no-code-field': '未出现验证码输入框',
   'inbox-unreachable': '无法打开临时收件箱页面',
   'code-timeout': '超时未收到新验证码',
@@ -656,7 +900,7 @@ export function planOtpBatchTargets(params: {
 }
 
 export const OTP_PARSE_REASON_LABELS: Record<MuseBatchOtpParseError['reason'], string> = {
-  'missing-inbox': '缺少收件箱链接',
+  'missing-inbox': '缺少收件箱链接或密码+2FA',
   'bad-email': '邮箱格式无效',
   'bad-url': '收件箱链接必须是公网 http(s):// 地址',
   duplicate: '重复邮箱',

@@ -1,14 +1,20 @@
 import { describe, expect, it } from 'vitest';
+import { decodeBase32, generateTotpCode, totpSecondsRemaining } from '../../src/main/browser/totp';
 import {
+  classifyVerificationStep,
   extractAcalmsToken,
   extractInboxOtpSnapshotFromText,
   extractLoginCodes,
+  extractRawTotpSecret,
+  extractTotpSecretFromUrl,
+  inferDefaultInboxUrlForEmail,
   isTempMailPlusUrl,
   isXmmailApiUrl,
   isYich9CodeUrl,
   maskEmail,
   matchAccountByTargetHint,
   museOtpImportKey,
+  normalizeBase32Secret,
   otpRetryDelayMs,
   parseMuseBatchOtp,
   pickFreshCode,
@@ -232,5 +238,151 @@ describe('museBatchImport parser & OTP extraction helpers', () => {
     ]);
     expect(res.skippedProseLines).toBe(5);
     expect(res.errors).toEqual([{ line: 11, reason: 'missing-inbox' }]);
+  });
+
+  it('parses email + password + 2FA formats (2fa.show, 2fa.live, otpauth, raw Base32) with special-char passwords and TempMail.Plus fallback', () => {
+    // 严格使用合成测试凭据与 RFC 公开测试密钥
+    const input = [
+      'demo01@merepost.com-----Fake$Pass=2027^Test#9----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+      'Muse-08 | demo02@gmail.com | Pass,With;Semi--Dash! | https://2fa.live/tok/GEZDGNBVGY3TQOJQ',
+      'demo03@example.org----MySecret#99----otpauth://totp/Meta:demo03@example.org?secret=JBSWY3DPEHPK3PXP&issuer=Meta',
+      'demo04@example.net | Str0ng!Pass | JBSW Y3DP EHPK 3PXP',
+      '账号：demo05@fexpost.com----密码：Abc$1234----2FA：GEZDGNBVGY3TQOJQ----https://xingxuan.si/a/demo05@fexpost.com',
+      'demo06@example.com----https://2fa.show/2fa/JBSWY3DPEHPK3PXP----PassAfter2fa!1',
+      'only2fa@gmail.com----https://2fa.show/2fa/JBSWY3DPEHPK3PXP',
+    ].join('\n');
+
+    const { items, errors } = parseMuseBatchOtp(input);
+    expect(items).toHaveLength(6);
+
+    // 1) merepost.com 自动补全 tempmail.plus 兜底 + 保留复杂符号密码 + 提取本地 2FA 密钥
+    expect(items[0]).toMatchObject({
+      email: 'demo01@merepost.com',
+      password: 'Fake$Pass=2027^Test#9',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+      inboxUrl: 'https://tempmail.plus/',
+    });
+
+    // 2) 非 TempMail 域名无收件箱链接但有密码+2FA：直接通过，并保留行首槽位提示与密码中的逗号/分号/双连字符
+    expect(items[1]).toMatchObject({
+      targetHint: 'Muse-08',
+      email: 'demo02@gmail.com',
+      password: 'Pass,With;Semi--Dash!',
+      totpSecret: 'GEZDGNBVGY3TQOJQ',
+    });
+    expect(items[1]?.inboxUrl).toBeUndefined();
+
+    // 3) otpauth://totp URI
+    expect(items[2]).toMatchObject({
+      email: 'demo03@example.org',
+      password: 'MySecret#99',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+    expect(items[2]?.inboxUrl).toBeUndefined();
+
+    // 4) 带空格分组的原始 Base32 密钥
+    expect(items[3]).toMatchObject({
+      email: 'demo04@example.net',
+      password: 'Str0ng!Pass',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+
+    // 5) 带中文标签且同时提供 2FA 与显式收件箱链接
+    expect(items[4]).toMatchObject({
+      email: 'demo05@fexpost.com',
+      password: 'Abc$1234',
+      totpSecret: 'GEZDGNBVGY3TQOJQ',
+      inboxUrl: 'https://xingxuan.si/a/demo05@fexpost.com',
+    });
+
+    // 6) 2FA 链接在密码前也正常识别
+    expect(items[5]).toMatchObject({
+      email: 'demo06@example.com',
+      password: 'PassAfter2fa!1',
+      totpSecret: 'JBSWY3DPEHPK3PXP',
+    });
+
+    // 7) 既无收件箱又缺密码的残缺 2FA 行被拒绝
+    expect(errors).toEqual([{ line: 7, reason: 'missing-inbox' }]);
+
+    expect(inferDefaultInboxUrlForEmail('a@merepost.com')).toBe('https://tempmail.plus/');
+    expect(inferDefaultInboxUrlForEmail('a@gmail.com')).toBeUndefined();
+    expect(normalizeBase32Secret('jbsw-y3dp ehpk 3pxp===')).toBe('JBSWY3DPEHPK3PXP');
+    expect(normalizeBase32Secret('SHORT123')).toBeNull();
+    expect(extractTotpSecretFromUrl('https://2fa.show/2fa/JBSWY3DPEHPK3PXP')).toBe('JBSWY3DPEHPK3PXP');
+    expect(extractTotpSecretFromUrl('https://2fa.example.org/2fa')).toBeNull();
+    expect(extractRawTotpSecret('INVITE-ONLY')).toBeNull();
+    expect(extractRawTotpSecret('MyMixedCasePass12345')).toBeNull();
+    expect(extractRawTotpSecret('JBSWY3DPEHPK3PXP')).toBe('JBSWY3DPEHPK3PXP');
+
+    // 凭证类失败不自动重试
+    expect(shouldAutoRetryOtp('password-rejected', 1)).toBe(false);
+    expect(shouldAutoRetryOtp('missing-password', 1)).toBe(false);
+    expect(shouldAutoRetryOtp('missing-totp', 1)).toBe(false);
+    expect(shouldAutoRetryOtp('totp-rejected', 1)).toBe(false);
+    expect(shouldAutoRetryOtp('missing-inbox', 1)).toBe(false);
+  });
+
+  it('computes RFC 6238 SHA-1 TOTP codes strictly locally without network access', () => {
+    // RFC 6238 Appendix B 标准测试密钥（ASCII "12345678901234567890" 的 Base32 编码）
+    const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+    expect(decodeBase32(rfcSecret).toString('ascii')).toBe('12345678901234567890');
+    expect(generateTotpCode(rfcSecret, 59 * 1000)).toBe('287082');
+    expect(generateTotpCode(rfcSecret, 1111111109 * 1000)).toBe('081804');
+    expect(generateTotpCode(rfcSecret, 1234567890 * 1000)).toBe('005924');
+    expect(generateTotpCode(rfcSecret, 2000000000 * 1000)).toBe('279037');
+    expect(totpSecondsRemaining(0)).toBe(30);
+    expect(totpSecondsRemaining(29_000)).toBe(1);
+    expect(totpSecondsRemaining(30_000)).toBe(30);
+  });
+
+  it('classifies multilingual 2FA authenticator vs email OTP verification screens accurately', () => {
+    expect(
+      classifyVerificationStep(
+        'https://auth.meta.com/two_step_verification/ enter the 6-digit code from your authentication app',
+        { hasTotpSecret: true, hasInboxUrl: true, passwordSubmitted: true },
+      ),
+    ).toBe('totp');
+    expect(
+      classifyVerificationStep('请输入身份验证器应用生成的 6 位代码', {
+        hasTotpSecret: true,
+        hasInboxUrl: true,
+        passwordSubmitted: true,
+      }),
+    ).toBe('totp');
+    expect(
+      classifyVerificationStep('認証アプリで生成された 6 桁のコードを入力してください', {
+        hasTotpSecret: true,
+        hasInboxUrl: true,
+      }),
+    ).toBe('totp');
+    expect(
+      classifyVerificationStep('We sent a 6-digit code to demo01@merepost.com. Check your email.', {
+        hasTotpSecret: true,
+        hasInboxUrl: true,
+      }),
+    ).toBe('email');
+    expect(
+      classifyVerificationStep('我们已将 6 位验证码发送至你的邮箱，请查看收件箱', {
+        hasTotpSecret: true,
+        hasInboxUrl: true,
+      }),
+    ).toBe('email');
+    // 文案模糊时：提交过密码且持有 2FA 密钥优先走 TOTP
+    expect(
+      classifyVerificationStep('Enter 6-digit code', {
+        hasTotpSecret: true,
+        hasInboxUrl: true,
+        passwordSubmitted: true,
+      }),
+    ).toBe('totp');
+    // 仅有邮箱接码能力时走 email
+    expect(
+      classifyVerificationStep('Enter 6-digit code', {
+        hasTotpSecret: false,
+        hasInboxUrl: true,
+        passwordSubmitted: false,
+      }),
+    ).toBe('email');
   });
 });
