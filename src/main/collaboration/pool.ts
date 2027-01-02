@@ -1,6 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { DialogueProbe, MemberInfo, MemberState, PoolInput, PoolSettings, ProjectTask, ProjectView, PublicUpload, SendResult } from '../../shared/collaboration';
+import {
+  outputMediaKind,
+  type DeliverableMediaKind,
+  type DialogueProbe,
+  type MemberInfo,
+  type MemberState,
+  type PoolInput,
+  type PoolSettings,
+  type ProjectTask,
+  type ProjectView,
+  type PublicUpload,
+  type QuotaScope,
+  type SendResult,
+} from '../../shared/collaboration';
 import {
   computeDynamicQuotaRecovery,
   parseQuotaRetryAtFromText,
@@ -20,6 +33,7 @@ export type Inspection = {
   remaining?: number;
   retryAt?: number;
   errorText?: string;
+  taskKind?: DeliverableMediaKind;
 };
 type Submission = {
   state: SendResult | 'login' | 'protocol';
@@ -71,6 +85,9 @@ export type Lease = {
 };
 type History = MemberInfo & { last?:number };
 const cooldown = {login:60,quota:600,offline:60,blocked:120,rate:120,ready:0,busy:30,loading:0};
+const QUOTA_PROBATION_TTL_MS = 7 * 86_400_000;
+const VIDEO_QUOTA_TEXT_RE =
+  /video_daily_budget_exhausted|视[频頻]|影片|動画|ビデオ|동영상|\bvideos?\b|vidéos?|vídeos?|видео/i;
 
 export class ProductionPool {
   private history: Record<string,History>;
@@ -149,10 +166,23 @@ export class ProductionPool {
 
   private normalizedHistoryState(h: History | undefined, now: number): MemberInfo {
     if (!h) return { state: 'ready' };
+    const activeProbation =
+      h.quotaProbationAt !== undefined && now - h.quotaProbationAt < QUOTA_PROBATION_TTL_MS
+        ? h.quotaProbationAt
+        : undefined;
     if (h.state !== 'ready' && h.retryAt !== undefined && h.retryAt <= now) {
       return {
         state: 'ready',
         checked: h.checked,
+        ...(activeProbation !== undefined
+          ? {
+              quotaTriggeredAt: h.quotaTriggeredAt,
+              quotaHits: h.quotaHits,
+              quotaSource: h.quotaSource,
+              quotaScope: h.quotaScope,
+              quotaProbationAt: activeProbation,
+            }
+          : {}),
       };
     }
     return {
@@ -164,6 +194,8 @@ export class ProductionPool {
       retryAtKind: h.retryAtKind,
       quotaHits: h.quotaHits,
       quotaSource: h.quotaSource,
+      quotaScope: h.quotaScope,
+      ...(activeProbation !== undefined ? { quotaProbationAt: activeProbation } : {}),
     };
   }
 
@@ -216,7 +248,11 @@ export class ProductionPool {
     }
     const prev = this.history[accountId];
     if (!prev) return false;
-    if (onlyStates && !onlyStates.includes(prev.state)) {
+    const matchesOnlyStates =
+      !onlyStates ||
+      onlyStates.includes(prev.state) ||
+      (onlyStates.includes('quota') && prev.quotaProbationAt !== undefined);
+    if (!matchesOnlyStates) {
       return false;
     }
     this.history[accountId] = {
@@ -228,6 +264,8 @@ export class ProductionPool {
       retryAtKind: undefined,
       quotaHits: undefined,
       quotaSource: undefined,
+      quotaScope: undefined,
+      quotaProbationAt: undefined,
       checked: Date.now(),
     };
     this.put('muse-production', JSON.stringify(this.history));
@@ -235,10 +273,51 @@ export class ProductionPool {
   }
 
   /**
+   * 仅在账号真正交付成品后才解除对应维度的限额观察期与退避计数：
+   * - 交付视频，或原限额非仅视频范围：彻底恢复健康权重
+   * - 仅视频限额受限时交付图片/音频：保留视频冷却与观察降权，避免生图误解除视频限额
+   */
+  markDelivered(accountId: string, mediaKind: DeliverableMediaKind, now = Date.now()): void {
+    if (
+      !accountId ||
+      accountId === '__proto__' ||
+      accountId === 'constructor' ||
+      accountId === 'prototype'
+    ) {
+      return;
+    }
+    const prev = this.history[accountId];
+    if (!prev) {
+      this.history[accountId] = { state: 'ready', checked: now, last: now };
+      this.put('muse-production', JSON.stringify(this.history));
+      return;
+    }
+    if (mediaKind !== 'video' && prev.quotaScope === 'video') {
+      this.history[accountId] = { ...prev, checked: now, last: now };
+      this.put('muse-production', JSON.stringify(this.history));
+      return;
+    }
+    this.history[accountId] = {
+      ...prev,
+      state: 'ready',
+      checked: now,
+      last: now,
+      retryAt: undefined,
+      quotaTriggeredAt: undefined,
+      retryAtKind: undefined,
+      quotaHits: undefined,
+      quotaSource: undefined,
+      quotaScope: undefined,
+      quotaProbationAt: undefined,
+    };
+    this.put('muse-production', JSON.stringify(this.history));
+  }
+
+  /**
    * 统一记录全场景（后台制片 / 前台窗口 / 网页路由）触发的视频/额度上限：
-   * - 记录精确触发时间 quotaTriggeredAt
+   * - 记录精确触发时间 quotaTriggeredAt 与观察期 quotaProbationAt
    * - 按真实信号动态计算恢复/复检时间（绝不写死固定小时数）
-   * - 自动触发该号周额度刷新以校准官方 resetsAt
+   * - 自动区分仅视频限额（不误伤生图/配音）与全账号周额度耗尽
    */
   recordQuotaLimit(
     accountId: string,
@@ -246,6 +325,7 @@ export class ProductionPool {
       source?: QuotaLimitSource;
       explicitRetryAtMs?: number;
       errorText?: string;
+      taskKind?: DeliverableMediaKind;
       nowMs?: number;
     },
   ): boolean {
@@ -280,19 +360,33 @@ export class ProductionPool {
       return false;
     }
 
+    const quotaSnapshot = this.host?.quotaOf?.(accountId);
+    const summary = quotaSnapshot ? summarizeMuseQuota(quotaSnapshot, now) : null;
     const activePrevQuota =
       prev?.state === 'quota' && prev.retryAt !== undefined && prev.retryAt > now;
+    const recentQuotaStamp = prev?.quotaTriggeredAt ?? prev?.quotaProbationAt ?? 0;
     const recentHits =
-      prev?.state === 'quota' && (prev.quotaTriggeredAt ?? 0) > now - 7 * 86_400_000
+      (prev?.state === 'quota' || prev?.quotaProbationAt !== undefined) &&
+      recentQuotaStamp > now - QUOTA_PROBATION_TTL_MS
         ? (prev.quotaHits ?? 1)
         : 0;
     const recovery = computeDynamicQuotaRecovery({
       nowMs: now,
       explicitRetryAtMs: opts?.explicitRetryAtMs,
       errorText: opts?.errorText,
-      quotaSnapshot: this.host?.quotaOf?.(accountId),
+      quotaSnapshot,
       previousHits: activePrevQuota ? Math.max(0, recentHits - 1) : recentHits,
     });
+
+    const quotaScope: QuotaScope =
+      summary?.level === 'exhausted' ||
+      opts?.taskKind === 'image' ||
+      opts?.taskKind === 'audio' ||
+      (activePrevQuota && prev?.quotaScope === 'all')
+        ? 'all'
+        : opts?.taskKind === 'video' || VIDEO_QUOTA_TEXT_RE.test(opts?.errorText ?? '')
+          ? 'video'
+          : 'all';
 
     this.history[accountId] = {
       ...prev,
@@ -305,6 +399,8 @@ export class ProductionPool {
       quotaTriggeredAt: activePrevQuota && prev?.quotaTriggeredAt ? prev.quotaTriggeredAt : now,
       quotaHits: recovery.hits,
       quotaSource: source,
+      quotaScope,
+      quotaProbationAt: now,
     };
     this.put('muse-production', JSON.stringify(this.history));
     this.host?.onAccountActivity?.(accountId, 'quota');
@@ -326,11 +422,12 @@ export class ProductionPool {
     const resetMs = summary.resetAtMs;
     if (!resetMs || resetMs <= now) return false;
 
-    if (summary.level === 'exhausted' && prev.retryAtKind !== 'exact') {
+    if (summary.level === 'exhausted' && (prev.retryAtKind !== 'exact' || prev.quotaScope !== 'all')) {
       this.history[accountId] = {
         ...prev,
         retryAt: resetMs,
         retryAtKind: 'exact',
+        quotaScope: 'all',
         checked: now,
       };
       this.put('muse-production', JSON.stringify(this.history));
@@ -350,20 +447,41 @@ export class ProductionPool {
     return false;
   }
 
+  private isBlockedByCooldown(h: History | undefined, isVideoTask: boolean, now: number): boolean {
+    if (!h || h.retryAt === undefined || h.retryAt <= now) return false;
+    // 仅视频限额受限时，不阻断图片或音频任务（保留总周额度利用率）
+    if (h.state === 'quota' && h.quotaScope === 'video' && !isVideoTask) return false;
+    return true;
+  }
+
+  private probationRank(h: History | undefined, isVideoTask: boolean, now: number): number {
+    if (!h?.quotaProbationAt || now - h.quotaProbationAt >= QUOTA_PROBATION_TTL_MS) return 0;
+    if (h.quotaScope === 'video' && !isVideoTask) return 0;
+    return 1;
+  }
+
   available(project:ProjectView,t:ProjectTask,allowed:Set<string>) {
     const now = Date.now();
-    const base = this.candidates(project,t).filter(m=>allowed.has(m.id) && (this.history[m.id]?.retryAt ?? 0)<=now);
+    const isVideoTask = outputMediaKind(t.output) === 'video';
+    const base = this.candidates(project,t).filter(
+      m => allowed.has(m.id) && !this.isBlockedByCooldown(this.history[m.id], isVideoTask, now),
+    );
     if (t.pool === 'api' || !this.host?.quotaOf) {
-      return base.sort((a,b)=>(this.history[a.id]?.last ?? 0)-(this.history[b.id]?.last ?? 0));
+      return base.sort((a,b)=>
+        (this.probationRank(this.history[a.id], isVideoTask, now) - this.probationRank(this.history[b.id], isVideoTask, now)) ||
+        ((this.history[a.id]?.last ?? 0) - (this.history[b.id]?.last ?? 0)),
+      );
     }
     const scored = base.map((m) => ({
       member: m,
+      probation: this.probationRank(this.history[m.id], isVideoTask, now),
       score: quotaScheduleScore(this.host!.quotaOf!(m.id), now),
       last: this.history[m.id]?.last ?? 0,
     }));
     const usable = scored.filter((item) => !item.score.definitivelyUnavailable);
     return usable
       .sort((a, b) =>
+        (a.probation - b.probation) ||
         (a.score.tier - b.score.tier) ||
         (b.score.sortRemaining - a.score.sortRemaining) ||
         (a.last - b.last),
@@ -377,23 +495,44 @@ export class ProductionPool {
         source: 'pool',
         explicitRetryAtMs: info?.retryAt,
         errorText: info?.errorText,
+        taskKind: info?.taskKind,
       });
       return;
     }
     const now=Date.now();
     const old=this.history[l.id];
+    // 生图/配音任务在视频限额冷却期间执行 inspect() 时，不可覆盖正在生效的视频冷却窗口
+    if (
+      state === 'ready' &&
+      old?.state === 'quota' &&
+      old.quotaScope === 'video' &&
+      old.retryAt !== undefined &&
+      old.retryAt > now
+    ) {
+      this.history[l.id] = {
+        ...old,
+        checked: now,
+        last: now,
+        remaining: info?.remaining ?? old.remaining,
+      };
+      this.put('muse-production', JSON.stringify(this.history));
+      return;
+    }
+    const keepProbation =
+      old?.quotaProbationAt !== undefined && now - old.quotaProbationAt < QUOTA_PROBATION_TTL_MS;
     this.history[l.id]={
       state,
       checked:now,
       last:state==='ready'?now:old?.last,
       remaining:info?.remaining,
       retryAt:cooldown[state]?info?.retryAt ?? now+cooldown[state]*1000:undefined,
-      ...(state === 'ready'
+      ...(keepProbation
         ? {
-            quotaTriggeredAt: undefined,
-            retryAtKind: undefined,
-            quotaHits: undefined,
-            quotaSource: undefined,
+            quotaTriggeredAt: old?.quotaTriggeredAt,
+            quotaHits: old?.quotaHits,
+            quotaSource: old?.quotaSource,
+            quotaScope: old?.quotaScope,
+            quotaProbationAt: old?.quotaProbationAt,
           }
         : {}),
     };

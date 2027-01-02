@@ -1097,7 +1097,10 @@ export const AccountPoolView: React.FC<AccountPoolViewProps> = ({
                                       summary.resetAtMs
                                         ? `账户总周额度将于 ${formatCompactDateTime(summary.resetAtMs, now)} 重置（滚动 7 天视频上限不一定同步恢复）`
                                         : null,
-                                      '到时间、前台成功出片或原地换号后均会自动解除',
+                                      member.quotaScope === 'video'
+                                        ? '仅暂停接视频单，生图与配音仍可正常使用'
+                                        : null,
+                                      '到时间自动降为兜底复检；成功出片或原地换号后自动转正',
                                     ]
                                       .filter(Boolean)
                                       .join('\n')
@@ -1116,6 +1119,34 @@ export const AccountPoolView: React.FC<AccountPoolViewProps> = ({
                             >
                               <RotateCcw className="w-2.5 h-2.5" />
                               解除冷却
+                            </button>
+                          </div>
+                        ) : member?.quotaProbationAt ? (
+                          <div className="flex items-center gap-2 flex-wrap justify-end">
+                            <span
+                              title={[
+                                member.quotaTriggeredAt
+                                  ? `上次限额触发：${formatCompactDateTime(member.quotaTriggeredAt, now)}（第 ${member.quotaHits ?? 1} 次）`
+                                  : null,
+                                member.quotaScope === 'video'
+                                  ? '视频任务将自动排在所有健康账号之后（仅全池无健康号时轻探复检）；生图与配音不受影响'
+                                  : '任务将自动排在所有健康账号之后（仅全池无健康号时轻探复检）',
+                                '成功交付新成品或点击「恢复优先」即可立即转正',
+                              ]
+                                .filter(Boolean)
+                                .join('\n')}
+                              className="px-2 py-0.5 rounded-full bg-[#FFF4DF] text-[#B86812] text-[10.5px] font-extrabold inline-flex items-center gap-1"
+                            >
+                              <Clock className="w-3 h-3 shrink-0" />
+                              {member.quotaScope === 'video' ? '视频限额观察中 · 仅兜底' : '限额观察中 · 仅兜底'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleClearCooldown(account.id, account.name)}
+                              className="text-[10.5px] font-bold text-[#594AE0] hover:underline inline-flex items-center gap-0.5 shrink-0"
+                            >
+                              <RotateCcw className="w-2.5 h-2.5" />
+                              恢复优先
                             </button>
                           </div>
                         ) : member && member.state !== 'ready' ? (

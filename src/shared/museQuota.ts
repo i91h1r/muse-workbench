@@ -97,6 +97,10 @@ export interface AccountPoolMemberStatus {
   quotaHits?: number;
   /** 触发来源：后台制片 / 前台窗口 / 网页路由 */
   quotaSource?: QuotaLimitSource;
+  /** 限额作用范围：'video' = 仅阻断视频任务（生图/配音仍可用），'all' = 全类型阻断 */
+  quotaScope?: 'all' | 'video';
+  /** 限额观察期时间戳（复检冷却到期后、真正交付新视频前用于调度降权与递增退避） */
+  quotaProbationAt?: number;
   task?: string;
   projectRoot?: string;
   projectName?: string;

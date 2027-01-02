@@ -2178,6 +2178,41 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
     expect(formatMusePausedStatusLabel('Genehmigung erforderlich')).toBe('待你授权');
     expect(formatMusePausedStatusLabel('Autorisation requise')).toBe('待你授权');
 
+    // 6) Verbatim Muse-05 plain-text 7-day video quota window full reply -> immediate failure: 'quota' (never noMediaReply)
+    const qFake = new FakeProtocolClient();
+    const qWorker = createNativeProtocolWorker({
+      task: makeTask({ output: 'EP03_S03_cand_v1.mp4' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      clientFactory: () => qFake,
+    });
+    await qWorker.inspect();
+    await qWorker.submit(null, []);
+    const qNid = String(qFake.streamPayloads[0]?.node_id ?? '');
+    qFake.events.push(
+      {
+        seq: 1,
+        event: 'delta.text_append',
+        payload: {
+          chat_context: { device_id: qNid },
+          text: '已开始生成 **EP03_S03_cand_v1_720p_24fps_6s.mp4**。**EP03_S03_cand_v1 同样没能生成——还是同一个过去 7 天视频额度窗口已满**，只尝试一次、服务端直接拒绝，没有产出 take，也没有重试。',
+        },
+      },
+      {
+        seq: 2,
+        event: 'delta.message_done',
+        payload: { chat_context: { device_id: qNid }, message_id: 'm_q1', status: 'completed' },
+      },
+    );
+    const qRep = await qWorker.read();
+    expect(qRep.failure).toBe('quota');
+    expect(qRep.noMediaReply).toBeUndefined();
+    expect(qRep.errorText).toContain('过去 7 天视频额度窗口已满');
+    qWorker.close();
+
     // 5) Timestamp formatting helper
     const refNow = new Date(2027, 0, 2, 12, 0, 0);
     const sameDayIso = new Date(2027, 0, 2, 10, 2, 49).toISOString();

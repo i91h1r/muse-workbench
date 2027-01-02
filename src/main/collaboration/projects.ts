@@ -10,6 +10,7 @@ import {
   type SendResult, type DialogueProbe, type AgentSettings, type AgentName, type PoolInput, museLimitKind, limitLabels,
 } from '../../shared/collaboration';
 import { summarizeTasks } from '../../shared/taskProgress';
+import { parseQuotaRetryAtFromText } from '../../shared/museQuota';
 import { asPng } from './png';
 import { ProductionPool, type PoolHost, type Lease } from './pool';
 import { AgentBridge, runLocalAgent, validateAgents, type AgentRunner } from './agents';
@@ -198,6 +199,7 @@ export class ProjectDesk {
       source?: import('../../shared/museQuota').QuotaLimitSource;
       explicitRetryAtMs?: number;
       errorText?: string;
+      taskKind?: DeliverableMediaKind;
     },
   ) {
     return this.pool.recordQuotaLimit(accountId, opts);
@@ -540,6 +542,7 @@ export class ProjectDesk {
               this.pool.recordQuotaLimit(link.target.accountId, {
                 source: 'route',
                 errorText: 'text' in sample ? sample.text : undefined,
+                taskKind: outputMediaKind(task.output),
               });
             }
             if (route) {
@@ -1299,12 +1302,13 @@ export class ProjectDesk {
     const dir=join(config.groupsDir,task.group);
     const sub=task.submission!;
     const finish=()=>{this.pool.release(l);delete job.lease;};
+    const taskKind = outputMediaKind(task.output);
     const quota=async (muse?:ProjectTask['muse'], retryAt?: number, errorText?: string)=>{
       const textHint = errorText || muse?.replies.at(-1)?.text;
       this.pool.update(
         l,
         'quota',
-        retryAt || textHint ? { state: 'quota', preview: null, retryAt, errorText: textHint } : undefined,
+        { state: 'quota', preview: null, ...(retryAt ? { retryAt } : {}), ...(textHint ? { errorText: textHint } : {}), taskKind },
       );
       const reason='额度不足，'+(sub.state==='sent'?'生成未启动或失败':'提交未被接受');
       job.allowed!.delete(l.id);
@@ -1365,6 +1369,7 @@ export class ProjectDesk {
       const flow=await this.storeResult(project,task,l.data);
       job.ticket=flow.ticket;
       this.pool.forget(project,task);
+      this.pool.markDelivered(l.id, taskKind);
       this.host?.onAccountActivity?.(l.id, 'delivered');
       finish();
       return;
@@ -1398,6 +1403,10 @@ export class ProjectDesk {
         const next=nextDialogue(task.muse,sample,'muse');
         if (next && !l.preventRetry && stable && confirmedQuotaFailure(next)) return quota(next);
         if (noMediaReply && next) {
+          const replyText = next.replies.at(-1)?.text ?? '';
+          if (!l.preventRetry && (next.limitKind === 'quota' || museLimitKind(replyText) === 'quota')) {
+            return quota(next, parseQuotaRetryAtFromText(replyText), replyText);
+          }
           const reason = 'Muse 回复了建议或说明，未生成目标成品（已回传给助手）';
           await this.writeReceipt(project, task, {
             muse: next,
@@ -1462,6 +1471,7 @@ export class ProjectDesk {
     this.pool.recordQuotaLimit(route.target.accountId, {
       source: 'route',
       errorText: muse?.replies.at(-1)?.text,
+      taskKind: outputMediaKind(task.output),
     });
     this.links = this.links.filter(l => l.root !== project.root || l.key !== task.key);
     delete task.sync;
@@ -1715,7 +1725,10 @@ export class ProjectDesk {
     catch { result = 'uncertain'; }
     if (result === 'quota' && portable) return this.reassign(project, task, route, job);
     if (result === 'quota') {
-      this.pool.recordQuotaLimit(route.target.accountId, { source: 'route' });
+      this.pool.recordQuotaLimit(route.target.accountId, {
+        source: 'route',
+        taskKind: outputMediaKind(task.output),
+      });
     }
     if (result !== 'sent') {
       route.hold = reasons[result];

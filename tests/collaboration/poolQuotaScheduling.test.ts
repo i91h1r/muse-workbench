@@ -290,4 +290,170 @@ describe('Quota-aware ProductionPool scheduling & global account pool persistenc
 
     desk.dispose();
   });
+
+  it('auto-isolates plain-text video quota limits, preserves image usability, demotes post-cooldown probation behind healthy accounts, escalates backoff, and allows unchanged prompt on portable pool rebuild', async () => {
+    const { vi } = await import('vitest');
+    const { museLimitKind } = await import('../../src/shared/collaboration');
+    const { confirmedQuotaFailure, nextDialogue } = await import('../../src/main/collaboration/dialogue');
+
+    const muse05Reply =
+      '已开始生成 **EP03_S03_cand_v1_720p_24fps_6s.mp4**。完成后直接在对话里返回，不上传临时存储、无公开链接。**EP03_S03_cand_v1 同样没能生成——还是同一个过去 7 天视频额度窗口已满**，只尝试一次、服务端直接拒绝，没有产出 take，也没有重试。没有可交付的 `EP03_S03_cand_v1_720p_24fps_6s.mp4`。现在排队待额度恢复的有 S02_v2、S03_v1 三条，恢复时间服务端没给出。';
+    expect(museLimitKind(muse05Reply)).toBe('quota');
+    expect(museLimitKind('過去 7 天的視頻生成額度已滿')).toBe('quota');
+    expect(museLimitKind('7-day video quota window is full')).toBe('quota');
+    expect(museLimitKind('動画生成枠がいっぱいです')).toBe('quota');
+    expect(museLimitKind('동영상 생성 한도가 가득 찼습니다')).toBe('quota');
+    expect(museLimitKind('Квота заполнена')).toBe('quota');
+    expect(museLimitKind('当前额度还没满，可以继续生成')).toBeUndefined();
+    expect(museLimitKind('Quota window is not full yet')).toBeUndefined();
+
+    const parsedDlg = nextDialogue(undefined, { text: muse05Reply, options: [], expires: [], media: [], streaming: false }, 'muse');
+    expect(parsedDlg?.state).toBe('request_limit');
+    expect(parsedDlg?.limitKind).toBe('quota');
+    expect(confirmedQuotaFailure(parsedDlg!)).toBe(true);
+
+    let nowMs = Date.UTC(2027, 0, 2, 5, 15, 0);
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs);
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4z8DwHwAFAAH/F1FwBgAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const futureSec = Math.floor((nowMs + 5 * 86_400_000) / 1000);
+    const quotas: Record<string, MuseQuotaSnapshot> = {
+      '5': makeQuota('5', 3, { resetsAt: futureSec }), // Muse-05: 97% left (highest weekly %)
+      '4': makeQuota('4', 4, { resetsAt: futureSec }), // Muse-04: 96% left
+      '1': makeQuota('1', 12, { resetsAt: futureSec }), // Muse-01: 88% left (healthy)
+    };
+    const pickedVideos: string[] = [];
+    const pickedImages: string[] = [];
+    const videoQuotaBlocked = new Set<string>(['5', '4']);
+    const host: PoolHost = {
+      name: (id) => `Muse-0${id}`,
+      quotaOf: (id) => quotas[id],
+      open: async (id, shot) => {
+        const isImg = shot.output.endsWith('.png');
+        if (isImg) pickedImages.push(id);
+        else pickedVideos.push(id);
+        return {
+          inspect: async () => ({ state: 'ready', preview }),
+          submit: async () => ({ state: 'sent' }),
+          read: async () => {
+            if (isImg) {
+              return { sample: { ...preview, text: '图片完成', media: [{ kind: 'image' as const, label: 'img.png' }] } };
+            }
+            if (videoQuotaBlocked.has(id)) {
+              // Simulate Muse-05 plain-text noMediaReply fallback path too
+              return id === '5'
+                ? {
+                    settled: true,
+                    noMediaReply: true,
+                    sample: { ...preview, text: muse05Reply },
+                  }
+                : { sample: null, failure: 'quota', errorText: '过去 7 天视频额度窗口已满' };
+            }
+            return { sample: success };
+          },
+          collect: async () =>
+            isImg ? pngBytes : Buffer.concat([clip, Buffer.from(`${shot.id}-${shot.version}-${nowMs}`)]),
+          close: () => {},
+        };
+      },
+    };
+
+    try {
+      const desk = new ProjectDesk(
+        db,
+        async (e) => ({
+          ticket: e.task.workflow?.ticket,
+          sha256: e.task.workflow?.sha256,
+          reason: '满额切号，保持原定分镜提示词不变',
+          standalone: true,
+          references: e.task.references,
+          action: e.event === 'rebuild' ? 'rebuild' : 'accept',
+          // Exact same prompt as v1 -> MUST succeed for portable pool rebuild!
+          prompt: e.task.prompt,
+        }),
+        host,
+      );
+      await desk.connect(root, cfg);
+      desk.setAgents(root, { Antigravity: 'test' });
+      await desk.setPool(root, { members: ['5', '4', '1'], parallel: 1 });
+      await writeFile(join(root, 'ref.png'), 'ref');
+
+      const submitShot = (id: string, output: string) =>
+        writeFile(
+          join(root, 'tasks', `${id}.json`),
+          JSON.stringify({
+            id,
+            version: 1,
+            agent: 'Antigravity',
+            dispatch: 'send',
+            context: 'portable',
+            pool: 'accounts',
+            title: id,
+            prompt: `独立分镜 ${id} 完整提示词`,
+            references: ['ref.png'],
+            output,
+          }),
+        );
+      const runScans = async (n: number) => {
+        for (let i = 0; i < n; i++) {
+          await desk.scan(async () => { throw new Error('no tabs'); }, async () => { throw new Error('no tabs'); });
+        }
+      };
+
+      // 1) S01.mp4 tries Muse-05 (97%) -> plain-text quota -> rebuilds with SAME prompt -> tries Muse-04 (96%) -> quota -> finishes on Muse-01 (88%)!
+      await submitShot('S01', 'S01.mp4');
+      await runScans(30);
+      expect(pickedVideos).toEqual(['5', '4', '1']);
+      const stAfterS01 = desk.getGlobalPoolStatus(['5', '4', '1']);
+      expect(stAfterS01['5']?.state).toBe('quota');
+      expect(stAfterS01['5']?.quotaScope).toBe('video');
+      expect(stAfterS01['5']?.quotaHits).toBe(1);
+      expect(stAfterS01['4']?.state).toBe('quota');
+      expect(stAfterS01['4']?.quotaScope).toBe('video');
+      expect(stAfterS01['1']?.state).toBe('ready');
+
+      // 2) Image task during video cooldown STILL runs on Muse-05 (highest weekly %) without wiping its video cooldown!
+      await submitShot('IMG01', 'IMG01.png');
+      await runScans(12);
+      expect(pickedImages).toEqual(['5']);
+      const stAfterImg = desk.getGlobalPoolStatus(['5']);
+      expect(stAfterImg['5']?.state).toBe('quota');
+      expect(stAfterImg['5']?.quotaScope).toBe('video');
+      expect(stAfterImg['5']?.quotaHits).toBe(1);
+
+      // 3) Advance 35 min (past initial 30m cooldown): Muse-05 & Muse-04 are now in probation, so S02.mp4 MUST STILL pick healthy Muse-01!
+      nowMs += 35 * 60_000;
+      const stProbation = desk.getGlobalPoolStatus(['5', '4', '1']);
+      expect(stProbation['5']?.state).toBe('ready');
+      expect(stProbation['5']?.quotaProbationAt).toBeGreaterThan(0);
+      await submitShot('S02', 'S02.mp4');
+      await runScans(12);
+      expect(pickedVideos).toEqual(['5', '4', '1', '1']);
+
+      // 4) Now Muse-01 also exhausts video quota -> fallback probes Muse-05 -> inspect() must NOT wipe quotaHits -> escalates to hit #2 (60m cooldown)!
+      videoQuotaBlocked.add('1');
+      await submitShot('S03', 'S03.mp4');
+      await runScans(24);
+      const stEscalated = desk.getGlobalPoolStatus(['5']);
+      expect(stEscalated['5']?.state).toBe('quota');
+      expect(stEscalated['5']?.quotaHits).toBe(2);
+      expect((stEscalated['5']?.retryAt ?? 0) - nowMs).toBeGreaterThanOrEqual(55 * 60_000);
+
+      // 5) Advance 65 min and un-exhaust Muse-05 -> delivering a real video automatically clears probation & restores Muse-05 to #1!
+      nowMs += 65 * 60_000;
+      videoQuotaBlocked.delete('5');
+      await submitShot('S04', 'S04.mp4');
+      await runScans(15);
+      const stRecovered = desk.getGlobalPoolStatus(['5']);
+      expect(stRecovered['5']?.state).toBe('ready');
+      expect(stRecovered['5']?.quotaProbationAt).toBeUndefined();
+      expect(stRecovered['5']?.quotaHits).toBeUndefined();
+
+      desk.dispose();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
 });

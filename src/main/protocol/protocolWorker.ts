@@ -1089,7 +1089,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
             sample: null,
             failure: 'quota',
             ...(retryAt ? { retryAt } : {}),
-            errorText: fullText.slice(0, 240),
+            errorText: fullText.slice(0, 480),
           };
         }
         if (limit === 'rate') {
@@ -1155,7 +1155,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
             sample: null,
             failure: 'quota',
             ...(retryAt ? { retryAt } : {}),
-            errorText: fullText.slice(0, 240),
+            errorText: fullText.slice(0, 480),
           };
         }
         return { sample: null, failure: 'failed' };

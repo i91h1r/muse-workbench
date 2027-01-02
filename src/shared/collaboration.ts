@@ -152,12 +152,12 @@ export const limitLabels = {
 // 页面探测和回执使用同一个判定函数。此函数也会直接在隔离页面中执行，不能依赖外部变量。
 export function museLimitKind(text: string): MuseLimitKind | undefined {
   const s = text.normalize('NFKC').replace(/\s+/g, ' ')
-    .replace(/(?:未|没有|沒有)(?:[达達]到|超[过過])|(?:not|n't|not yet) (?:reached|exceeded)|上限に達していません|한도에 도달하지|nicht erreicht|pas atteint|no (?:ha )?alcanzado/gi, '');
+    .replace(/(?:未|[还没沒]{1,2}|尚[未没沒])(?:[达達]到|超[过過]|用[满滿]|用完|用[尽盡]|耗[尽盡]|[满滿][额額]|[满滿]了?)|(?:not|n't|not yet)\s+(?:reached|exceeded|full|exhausted|depleted|maxed\s+out)|上限に達していません|한도에 도달하지|nicht erreicht|pas atteint|no (?:ha )?alcanzado/gi, '');
   if (/rate limit|too many requests|请求过于频繁|請求過於頻繁|リクエストが多すぎ|요청이 너무 많|zu viele anfragen|trop de requêtes|demasiadas solicitudes|muitas solicitações|troppe richieste|слишком много запросов/i.test(s)) return 'rate';
   if (/video_daily_budget_exhausted|budget_exhausted|insufficient_quota|予算超過|予算上限/i.test(s)) return 'quota';
   const reached = /(?:已[达達]|[达達]到|超[过過]|超出).{0,24}上限|上限(?:已[达達]|已超|已[满滿]|に達し|を超え|です)|(?:quota|limit) (?:has been )?(?:exceeded|reached)|(?:reached|exceeded) .{0,36}limit|(?:video limit|limit of \d+ videos) (?:for|on) this request|(?:video limit) .{0,36}(?:reached|exceeded)|한도(?:에 도달|를 초과)|limit(?:s)? (?:erreicht|überschritten)|limite (?:atteinte|dépassée)|límite (?:alcanzado|superado|excedido)|limite (?:atingido|excedido)|limite (?:raggiunto|superato)|лимит.{0,32}(?:исчерпан|достигнут|превышен)/i.test(s);
   if (reached && /(?:本次|[这這]次|[这這]个|這個|[单單]次|每[个個次]|[每本该該])[^。.!！]{0,12}(?:[请請]求|生成任[务務])|[请請]求(?:已|[达達]|超)|(?:この|今回の|1回の|一度の)リクエスト|(?:this|single|per|each) (?:video )?request|이번 요청|diese anfrage|cette requête|esta solicitud|esta solicitação|questa richiesta|этот запрос/i.test(s)) return 'request';
-  if (/(?:[额額]度|[积積]分|[点點][数數]|配[额額]|[余餘][额額])(?:(?:[还還]是?|仍然?|依然|也|都|暂[时時]?|目前|现[在]?|已[经經]?|早就|全[部]?|基[本]?|彻底|徹底|确实|確實|真[的]?|刚刚|剛剛){0,4})(?:用[尽盡]|耗[尽盡]|用完|用光|耗光|不足|不[够夠]|[为為]零|清零|[归歸]零|没恢复|沒恢復|尚未恢复|尚未恢復)|(?:クレジット|ポイント|利用枠|残高)(?:が|は|を|の残高が)?(?:不足|足りな|足りません|ありません|なくな|使い切|使い果た)|(?:크레딧|할당량|포인트)(?:이|가)?\s*(?:부족|소진|없)|(?:guthaben|kontingent|credits?)\s*(?:aufgebraucht|erschöpft|nicht ausreichend)|(?:crédits?|quota)\s*(?:insuffisants?|épuisés?)|(?:créditos?|cuota)\s*(?:insuficientes?|agotad[oa]s?)|(?:créditos?|cota)\s*(?:insuficientes?|esgotad[oa]s?)|(?:crediti|quota)\s*(?:insufficienti|esaurit[oi])|(?:недостаточно|исчерпаны?)\s*(?:кредит|квот)|(?:insufficient|not enough|out of|no more|no remaining|do not have enough|don['’]t have enough) (?:video |generation )?(?:credits?|quota)|(?:credits?|quota) (?:are |is |has been |still )?(?:insufficient|exhausted|depleted|used up)/i.test(s)) return 'quota';
+  if (/(?:[额額]度|[积積]分|[点點][数數]|配[额額]|[余餘][额額]|名[额額])(?:窗口|上限|周期|週期)?(?:(?:[还還]是?|仍然?|依然|也|都|暂[时時]?|暫時|目前|现[在]?|已[经經]?|早就|全[部]?|基[本]?|彻底|徹底|确实|確實|真[的]?|刚刚|剛剛){0,4})(?:用[尽盡]|耗[尽盡]|用完|用光|耗光|用[满滿]|耗[满滿]|已[满滿]|[满滿]了|爆[满滿]|不足|不[够夠]|[为為]零|清零|[归歸]零|没恢复|沒恢復|尚未恢复|尚未恢復)|[满滿][额額]|(?:7\s*天|一周|一週|本周|本週|视[频頻]|影片|滚[动動]|滾動).{0,12}(?:窗口|[额額]度|配[额額]).{0,6}(?:已[满滿]|[满滿]了|用[满滿]|爆[满滿]|用完|用[尽盡]|耗[尽盡])|(?:クレジット|ポイント|利用枠|動画(?:生成)?枠|残高)(?:が|は|を|の残高が)?(?:不足|足りな|足りません|ありません|なくな|使い切|使い果た|いっぱい|満杯)|(?:크레딧|할당량|포인트|동영상\s*생성\s*한도)(?:이|가)?\s*(?:부족|소진|없|가득|꽉\s*찼)|(?:guthaben|kontingent|credits?|videolimit)\s*(?:ist\s+|sind\s+)?(?:aufgebraucht|erschöpft|nicht ausreichend|voll)|(?:crédits?|quota|fenêtre\s+vidéo)\s*(?:est\s+|sont\s+)?(?:insuffisants?|épuisés?|pleine?|atteint)|(?:créditos?|cuota|ventana\s+de\s+v[ií]deo)\s*(?:est[áa]n?\s+)?(?:insuficientes?|agotad[oa]s?|llen[oa]s?)|(?:créditos?|cota|janela\s+de\s+v[ií]deo)\s*(?:est[áa]o?\s+)?(?:insuficientes?|esgotad[oa]s?|chei[oa]s?)|(?:crediti|quota|finestra\s+video)\s*(?:è\s+|sono\s+)?(?:insufficienti|esaurit[oi]|pien[ao])|(?:недостаточно|исчерпаны?)\s*(?:кредит|квот)|(?:квота|окно\s+видео)\s*(?:заполнена?|исчерпана?)|(?:insufficient|not enough|out of|no more|no remaining|do not have enough|don['’]t have enough) (?:video |generation )?(?:credits?|quota)|(?:credits?|quota|(?:7[- ]day\s+)?video\s+(?:generation\s+)?(?:quota|window|budget|cap))\s*(?:window\s*)?(?:are |is |has been |still |remains? )?(?:insufficient|exhausted|depleted|used up|full|maxed out|at capacity)/i.test(s)) return 'quota';
   if (reached) return /[额額]度|[点點][数數]|配[额額]|利用枠|クレジット|크레딧|할당량|guthaben|kontingent|crédits?|créditos?|crediti|кредит|квот|quota|credits?|daily limit|monthly limit|weekly|7\s*days?|7\s*天|週間|주간|wöchentlich|hebdomadaire|semanal|settimanale|недел|動画(?:生成)?上限|ビデオ(?:生成)?上限|视[频頻](?:生成)?上限|影片(?:生成)?上限|동영상.{0,12}한도|(?:video|видео).{0,16}(?:limit|grenze|limite|límite|лимит)|лимит.{0,24}видео/i.test(s) ? 'quota' : 'unknown';
 }
 
@@ -210,6 +210,7 @@ export interface ServiceEndpoint { id: string; url: string; name: string }
 export interface PoolSettings { protocolOnly?: boolean; members: string[]; parallel: number; services?: ServiceEndpoint[] }
 export interface PoolInput extends PoolSettings { services?: (ServiceEndpoint & { key?: string })[] }
 export type MemberState = 'ready' | 'loading' | 'busy' | 'login' | 'quota' | 'offline' | 'blocked' | 'rate';
+export type QuotaScope = 'all' | 'video';
 export type MemberInfo = {
   state: MemberState;
   remaining?: number;
@@ -219,6 +220,9 @@ export type MemberInfo = {
   retryAtKind?: 'exact' | 'recheck';
   quotaHits?: number;
   quotaSource?: 'pool' | 'browser' | 'route';
+  quotaScope?: QuotaScope;
+  /** 触发限额后的观察期时间戳（冷却到期后、真正交付新成品前用于视频调度降权与递增退避） */
+  quotaProbationAt?: number;
   task?: string;
 };
 export interface ProjectView {

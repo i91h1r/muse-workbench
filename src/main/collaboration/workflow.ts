@@ -68,8 +68,11 @@ export function validateAnswer(task: ProjectTask, raw: unknown): Answer {
     if (!flow.sha256 || a.sha256 !== flow.sha256 || !['accept','revise'].includes(a.action)) throw new Error('未核对本次成品');
     if (a.action === 'accept' || !task.maxRevisions) return a;
   } else if (flow.phase !== 'rebuild' || a.action !== 'rebuild') throw new Error('需要换号后的独立提示词');
+  const allowSamePromptOnPoolRebuild =
+    flow.phase === 'rebuild' && a.action === 'rebuild' && Boolean(task.pool) && task.context === 'portable';
   if (a.standalone !== true || typeof a.prompt !== 'string' || !a.prompt.trim() ||
-      a.prompt.normalize().replace(/\s+/g, '') === task.prompt.normalize().replace(/\s+/g, '') ||
+      (!allowSamePromptOnPoolRebuild &&
+        a.prompt.normalize().replace(/\s+/g, '') === task.prompt.normalize().replace(/\s+/g, '')) ||
       /^(?:(?:沿用|照着|按|同|接着|继续|再来)(?:刚才|上次|上一[个条段版本]|原来|前面)|(?:continue|same as|as) (?:the )?(?:previous|before|last)|(?:先ほど|前回)の続き|繼續上一)/i.test(a.prompt.trim())) {
     throw new Error('助手未提供可独立使用的新提示词');
   }
