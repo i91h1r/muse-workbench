@@ -39,6 +39,7 @@ import {
   describeMuseQuotaError,
   formatQuotaLimitBadge,
   formatQuotaResetCountdown,
+  formatRegionBlockBadge,
   isAccountInGlobalPool,
   summarizeMuseQuota,
   type GlobalAccountPoolConfig,
@@ -80,8 +81,11 @@ export function formatMemberStatus(info?: MemberInfo, quota?: MuseQuotaSnapshot)
     const now = Date.now();
     const expired = info.state !== 'ready' && info.retryAt !== undefined && info.retryAt <= now;
     const effectiveState = expired ? 'ready' : info.state;
+    const regionBadge = formatRegionBlockBadge(info, now);
     const quotaBadge = formatQuotaLimitBadge(info, now);
-    if (quotaBadge) {
+    if (regionBadge) {
+      parts.push(regionBadge);
+    } else if (quotaBadge) {
       parts.push(quotaBadge);
     } else if (effectiveState !== 'ready' || info.task || (!expired && info.remaining !== undefined)) {
       const time = (t: number) =>

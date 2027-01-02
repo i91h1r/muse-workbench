@@ -161,6 +161,24 @@ export function museLimitKind(text: string): MuseLimitKind | undefined {
   if (reached) return /[额額]度|[点點][数數]|配[额額]|利用枠|クレジット|크레딧|할당량|guthaben|kontingent|crédits?|créditos?|crediti|кредит|квот|quota|credits?|daily limit|monthly limit|weekly|7\s*days?|7\s*天|週間|주간|wöchentlich|hebdomadaire|semanal|settimanale|недел|動画(?:生成)?上限|ビデオ(?:生成)?上限|视[频頻](?:生成)?上限|影片(?:生成)?上限|동영상.{0,12}한도|(?:video|видео).{0,16}(?:limit|grenze|limite|límite|лимит)|лимит.{0,24}видео/i.test(s) ? 'quota' : 'unknown';
 }
 
+/**
+ * 识别 11 国语言的「地区/国家功能限制（如当前国家/地区无法使用视频生成）」回复。
+ */
+export function isMuseRegionRestrictedText(text: string): boolean {
+  const s = text
+    .normalize('NFKC')
+    .replace(/\s+/g, ' ')
+    .replace(
+      /(?:未受|不受|[没沒]有|[无無]|非|并非|並非)(?:任何)?(?:地[区區]|区域|區域|地理|地域)限制|(?:no|not|without)\s+(?:region|geo)[- ]?(?:restrict(?:ed|ion)|block(?:ed)?)|地域制限(?:は|が)?(?:ありません|ない|なし)|지역\s*제한(?:이)?\s*없/gi,
+      '',
+    );
+  return (
+    /(?:地[区區]|区域|區域|地理|地域)限制|国家\s*[\/／、或与和]\s*地[区區].{0,16}(?:无法|無法|不能|不支持|不支援|不可用|受限|暂未开放|暫未開放|禁止)|(?:当前|目前|您|你|该|該|本)?(?:账号|帳號|账户|帳戶)?(?:所在)?(?:国家|國家|地[区區]|区域|區域).{0,16}(?:无法使用|無法使用|无法生成|無法生成|不支持|不支援|不可用|暂未开放|暫未開放|受限)|(?:视[频頻]|影片)生成.{0,20}(?:在)?(?:当前|目前|您所在|你所在|该|該)?(?:国家|國家|地[区區]|区域|區域).{0,12}(?:无法|無法|不支持|不支援|不可用|未开放|未開放)|region[- ]?restrict(?:ed|ion)|geo[- ]?restrict(?:ed|ion)|geo[- ]?block(?:ed)?|(?:not available|unavailable|not supported|restricted|disabled)\s+in\s+(?:your|this|the)\s+(?:country(?:\s*(?:or|\/)\s*region)?|region|location|area|territory)|(?:your|this)\s+(?:country(?:\s*(?:or|\/)\s*region)?|region|location)\s+(?:is\s+)?(?:not\s+supported|restricted|cannot\s+use|does\s+not\s+support)|地域制限|国(?:または|・|\/)地域の制限|お住まいの(?:国|地域).{0,18}(?:利用でき|使用でき|対応して|サポートされて|制限)|지역\s*제한|국가.{0,6}지역.{0,14}(?:사용할 수 없|지원하지 않|이용할 수 없|제한)|regions?beschränkung|geo-?beschränkung|in\s+ihrer\s+(?:region|land)\s+nicht\s+(?:verfügbar|unterstützt)|restriction\s+(?:régionale|géographique)|non\s+disponible\s+dans\s+votre\s+(?:pays|région)|restricción\s+(?:regional|geográfica)|no\s+(?:está\s+)?disponible\s+en\s+tu\s+(?:país|región)|restrição\s+(?:regional|geográfica)|não\s+(?:está\s+)?disponível\s+na\s+sua\s+(?:região|país)|restrizione\s+(?:regionale|geografica)|non\s+disponibile\s+nel\s+tuo\s+(?:paese|regione)|региональн[а-яё]+\s+ограничен|недоступн[а-яё]+\s+в\s+вашем\s+(?:регионе|стране)/i.test(
+      s,
+    )
+  );
+}
+
 export type SendResult = 'attachment' | 'sent' | 'draft' | 'busy' | 'blocked' | 'uncertain' | 'missing' | MuseLimitKind;
 export type DialogueRoute = Pick<DialogueTarget, 'accountId' | 'accountName' | 'tabId' | 'label'> & { hold?: string; portable?: boolean };
 
@@ -223,6 +241,12 @@ export type MemberInfo = {
   quotaScope?: QuotaScope;
   /** 触发限额后的观察期时间戳（冷却到期后、真正交付新成品前用于视频调度降权与递增退避） */
   quotaProbationAt?: number;
+  /** 阻断细类（如地区限制） */
+  blockedKind?: 'region';
+  /** 阻断作用范围：'video' = 仅阻断视频接单（生图/配音仍可用），'all' = 全类型阻断 */
+  blockedScope?: QuotaScope;
+  /** 面向界面的阻断原因摘要 */
+  blockedReason?: string;
   task?: string;
 };
 export interface ProjectView {

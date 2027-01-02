@@ -36,7 +36,7 @@ export type Inspection = {
   taskKind?: DeliverableMediaKind;
 };
 type Submission = {
-  state: SendResult | 'login' | 'protocol';
+  state: SendResult | 'login' | 'protocol' | 'offline';
   remoteId?: string;
   retryAt?: number;
   errorText?: string;
@@ -44,7 +44,7 @@ type Submission = {
 type Report = {
   sample: DialogueProbe;
   progress?: number;
-  failure?: 'quota' | 'login' | 'rate' | 'failed';
+  failure?: 'quota' | 'login' | 'rate' | 'region' | 'failed';
   retryAt?: number;
   errorText?: string;
   settled?: boolean;
@@ -195,6 +195,9 @@ export class ProductionPool {
       quotaHits: h.quotaHits,
       quotaSource: h.quotaSource,
       quotaScope: h.quotaScope,
+      ...(h.blockedKind ? { blockedKind: h.blockedKind } : {}),
+      ...(h.blockedScope ? { blockedScope: h.blockedScope } : {}),
+      ...(h.blockedReason ? { blockedReason: h.blockedReason } : {}),
       ...(activeProbation !== undefined ? { quotaProbationAt: activeProbation } : {}),
     };
   }
@@ -266,6 +269,9 @@ export class ProductionPool {
       quotaSource: undefined,
       quotaScope: undefined,
       quotaProbationAt: undefined,
+      blockedKind: undefined,
+      blockedScope: undefined,
+      blockedReason: undefined,
       checked: Date.now(),
     };
     this.put('muse-production', JSON.stringify(this.history));
@@ -273,9 +279,9 @@ export class ProductionPool {
   }
 
   /**
-   * 仅在账号真正交付成品后才解除对应维度的限额观察期与退避计数：
-   * - 交付视频，或原限额非仅视频范围：彻底恢复健康权重
-   * - 仅视频限额受限时交付图片/音频：保留视频冷却与观察降权，避免生图误解除视频限额
+   * 仅在账号真正交付成品后才解除对应维度的限额观察期、退避计数或视频地区限制：
+   * - 交付视频，或原限额/阻断非仅视频范围：彻底恢复健康权重
+   * - 仅视频限额/视频地区限制受限时交付图片/音频：保留视频隔离，避免生图误解除视频限制
    */
   markDelivered(accountId: string, mediaKind: DeliverableMediaKind, now = Date.now()): void {
     if (
@@ -292,7 +298,7 @@ export class ProductionPool {
       this.put('muse-production', JSON.stringify(this.history));
       return;
     }
-    if (mediaKind !== 'video' && prev.quotaScope === 'video') {
+    if (mediaKind !== 'video' && (prev.quotaScope === 'video' || prev.blockedScope === 'video')) {
       this.history[accountId] = { ...prev, checked: now, last: now };
       this.put('muse-production', JSON.stringify(this.history));
       return;
@@ -309,8 +315,54 @@ export class ProductionPool {
       quotaSource: undefined,
       quotaScope: undefined,
       quotaProbationAt: undefined,
+      blockedKind: undefined,
+      blockedScope: undefined,
+      blockedReason: undefined,
     };
     this.put('muse-production', JSON.stringify(this.history));
+  }
+
+  /**
+   * 记录账号触发国家/地区功能限制（如视频生成地区受限）：
+   * 持久化锁定 7 天（非 2 分钟短冷却），仅隔离视频接单、不误伤生图/配音；
+   * 更换代理节点、重新登录、手动点「解除限制」或成功出视频后自动解除。
+   */
+  recordRegionRestriction(
+    accountId: string,
+    opts?: {
+      taskKind?: DeliverableMediaKind;
+      errorText?: string;
+      nowMs?: number;
+    },
+  ): boolean {
+    if (
+      !accountId ||
+      accountId === '__proto__' ||
+      accountId === 'constructor' ||
+      accountId === 'prototype'
+    ) {
+      return false;
+    }
+    const now = opts?.nowMs ?? Date.now();
+    const prev = this.history[accountId];
+    const blockedScope: QuotaScope =
+      opts?.taskKind === 'image' || opts?.taskKind === 'audio'
+        ? 'all'
+        : opts?.taskKind === 'video' || VIDEO_QUOTA_TEXT_RE.test(opts?.errorText ?? '')
+          ? 'video'
+          : 'all';
+    this.history[accountId] = {
+      ...prev,
+      state: 'blocked',
+      checked: now,
+      last: prev?.last,
+      retryAt: now + QUOTA_PROBATION_TTL_MS,
+      blockedKind: 'region',
+      blockedScope,
+      blockedReason: blockedScope === 'video' ? '地区限制，无法生成视频' : '当前地区受限，无法生成',
+    };
+    this.put('muse-production', JSON.stringify(this.history));
+    return true;
   }
 
   /**
@@ -449,8 +501,9 @@ export class ProductionPool {
 
   private isBlockedByCooldown(h: History | undefined, isVideoTask: boolean, now: number): boolean {
     if (!h || h.retryAt === undefined || h.retryAt <= now) return false;
-    // 仅视频限额受限时，不阻断图片或音频任务（保留总周额度利用率）
+    // 仅视频限额或仅视频地区限制受限时，不阻断图片或音频任务（保留总周额度利用率）
     if (h.state === 'quota' && h.quotaScope === 'video' && !isVideoTask) return false;
+    if (h.state === 'blocked' && h.blockedScope === 'video' && !isVideoTask) return false;
     return true;
   }
 
@@ -501,13 +554,13 @@ export class ProductionPool {
     }
     const now=Date.now();
     const old=this.history[l.id];
-    // 生图/配音任务在视频限额冷却期间执行 inspect() 时，不可覆盖正在生效的视频冷却窗口
+    // 生图/配音任务在视频限额或视频地区限制期间执行 inspect() 时，不可覆盖正在生效的视频隔离状态
     if (
       state === 'ready' &&
-      old?.state === 'quota' &&
-      old.quotaScope === 'video' &&
-      old.retryAt !== undefined &&
-      old.retryAt > now
+      old?.retryAt !== undefined &&
+      old.retryAt > now &&
+      ((old.state === 'quota' && old.quotaScope === 'video') ||
+        (old.state === 'blocked' && old.blockedScope === 'video'))
     ) {
       this.history[l.id] = {
         ...old,

@@ -2213,6 +2213,203 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
     expect(qRep.errorText).toContain('过去 7 天视频额度窗口已满');
     qWorker.close();
 
+    // 7) Multi-MB image uses file_ref (>1 MiB), upload network error -> offline (not attachment),
+    //    incomplete Noise send -> offline, post-send timeout -> reconnect & recover via node_id replay,
+    //    and region restriction with options -> failure: 'region' (not awaiting_decision)
+    const { MuseProtocolError } = await import('../../src/main/protocol/noiseClient');
+    const tmpDirV7 = await fs.mkdtemp(path.join(os.tmpdir(), 'muse-v017-'));
+    const bigPngPath = path.join(tmpDirV7, 'big_ref.png');
+    // >1 MiB valid PNG header payload triggers chunked file_ref upload instead of inline /chat/stream
+    const bigPng = Buffer.alloc(1_200_000, 0x11);
+    Buffer.from('89504e470d0a1a0a', 'hex').copy(bigPng, 0);
+    await fs.writeFile(bigPngPath, bigPng);
+    try {
+      // 7a) file_ref network error before /chat/stream -> offline (100% not sent, safe auto-requeue)
+      const failUploadFake = new FakeProtocolClient();
+      failUploadFake.uploadFileRef = async () => {
+        throw new MuseProtocolError('fs.write timeout');
+      };
+      const wUploadFail = createNativeProtocolWorker({
+        task: makeTask({ output: 'S25.mp4', references: ['big_ref.png'] }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        submitVerifyWaitMs: 20,
+        clientFactory: () => failUploadFake,
+      });
+      await wUploadFail.inspect();
+      expect(await wUploadFail.submit(null, [bigPngPath])).toEqual({ state: 'offline' });
+      expect(failUploadFake.streamPayloads).toHaveLength(0);
+      wUploadFail.close();
+
+      // 7b) Incomplete Noise frames before full send -> offline
+      const incompleteFake = new FakeProtocolClient();
+      incompleteFake.request = async (method, reqPath) => {
+        if (method === 'POST' && reqPath === '/chat/stream') {
+          throw new MuseProtocolError('WebSocket 发送失败', { framesSentComplete: false });
+        }
+        return { status: 200, body: Buffer.from('{}') };
+      };
+      const wIncomplete = createNativeProtocolWorker({
+        task: makeTask({ output: 'S25.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        submitVerifyWaitMs: 20,
+        clientFactory: () => incompleteFake,
+      });
+      await wIncomplete.inspect();
+      expect(await wIncomplete.submit(null, [])).toEqual({ state: 'offline' });
+      wIncomplete.close();
+
+      // 7c) /chat/stream times out AFTER frames sent -> reconnects, sees node_id in replay, recovers to sent & delivers video!
+      let capturedNodeId = '';
+      let clientCreationCount = 0;
+      const firstClient = new FakeProtocolClient();
+      firstClient.request = async (method, reqPath, body) => {
+        if (method === 'POST' && reqPath === '/chat/stream') {
+          capturedNodeId = String((body as { node_id?: string })?.node_id ?? '');
+          firstClient.close();
+          throw new MuseProtocolError('Hatch 请求超时 (/chat/stream)');
+        }
+        return { status: 200, body: Buffer.from('{}') };
+      };
+      const recoveredClient = new FakeProtocolClient();
+      recoveredClient.downloadData = Buffer.from('000000186674797069736f6d', 'hex');
+      const origConnect = recoveredClient.connect.bind(recoveredClient);
+      recoveredClient.connect = async () => {
+        await origConnect();
+        // Replay includes an older historical video BEFORE our node_id turn (must be ignored!) plus our recovered turn!
+        recoveredClient.events.push(
+          {
+            seq: 10,
+            event: 'delta.presentation',
+            payload: {
+              chat_context: { device_id: 'old-foreign-turn' },
+              data: { videos: [{ path: 'sandbox://workspace/out/old.mp4', mime: 'video/mp4' }] },
+            },
+          },
+          {
+            seq: 11,
+            event: 'delta.text_append',
+            payload: { chat_context: { device_id: capturedNodeId }, text: '已生成完毕' },
+          },
+          {
+            seq: 12,
+            event: 'delta.presentation',
+            payload: {
+              chat_context: { device_id: capturedNodeId },
+              data: { videos: [{ path: 'sandbox://workspace/out/S25_recovered.mp4', mime: 'video/mp4' }] },
+            },
+          },
+          {
+            seq: 13,
+            event: 'delta.message_done',
+            payload: { chat_context: { device_id: capturedNodeId }, status: 'completed' },
+          },
+        );
+      };
+      const wRecover = createNativeProtocolWorker({
+        task: makeTask({ output: 'S25.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        submitVerifyWaitMs: 30,
+        clientFactory: () => {
+          clientCreationCount += 1;
+          return clientCreationCount === 1 ? firstClient : recoveredClient;
+        },
+      });
+      await wRecover.inspect();
+      expect(await wRecover.submit(null, [])).toEqual({ state: 'sent' });
+      const recRep = await wRecover.read();
+      expect(recRep.progress).toBe(100);
+      expect(recRep.sample && 'media' in recRep.sample ? recRep.sample.media : []).toEqual([
+        { kind: 'video', label: '视频' },
+      ]);
+      const dl = await wRecover.collect(recRep.sample);
+      expect(dl?.length).toBeGreaterThan(0);
+      wRecover.close();
+
+      // 7d) /chat/stream times out and replay does NOT contain node_id -> conservatively stays uncertain
+      let missCount = 0;
+      const miss1 = new FakeProtocolClient();
+      miss1.request = async (method, reqPath) => {
+        if (method === 'POST' && reqPath === '/chat/stream') {
+          miss1.close();
+          throw new MuseProtocolError('Hatch 请求超时 (/chat/stream)');
+        }
+        return { status: 200, body: Buffer.from('{}') };
+      };
+      const miss2 = new FakeProtocolClient();
+      const wMiss = createNativeProtocolWorker({
+        task: makeTask({ output: 'S25.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        submitVerifyWaitMs: 30,
+        clientFactory: () => {
+          missCount += 1;
+          return missCount === 1 ? miss1 : miss2;
+        },
+      });
+      await wMiss.inspect();
+      expect(await wMiss.submit(null, [])).toEqual({ state: 'uncertain' });
+      wMiss.close();
+
+      // 7e) Verbatim Muse-16 region restriction WITH options -> failure: 'region' (overrides options!)
+      const regFake = new FakeProtocolClient();
+      const wReg = createNativeProtocolWorker({
+        task: makeTask({ output: 'EP03_S28_cand_v1.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        clientFactory: () => regFake,
+      });
+      await wReg.inspect();
+      await wReg.submit(null, []);
+      const rNid = String(regFake.streamPayloads[0]?.node_id ?? '');
+      regFake.events.push(
+        {
+          seq: 1,
+          event: 'delta.text_append',
+          payload: {
+            chat_context: { device_id: rNid },
+            text: '这段没生成出来，如实报卡点：视频生成工具返回了明确的地区限制，当前账号所在国家/地区无法使用视频生成功能，不是临时故障，重试也不会恢复。',
+          },
+        },
+        {
+          seq: 2,
+          event: 'delta.presentation',
+          payload: {
+            chat_context: { device_id: rNid },
+            data: { options: [{ label: '先按同一构图生成一张静态关键帧图' }, { label: '把视频生成不可用反馈给 Muse 团队' }] },
+          },
+        },
+        {
+          seq: 3,
+          event: 'delta.message_done',
+          payload: { chat_context: { device_id: rNid }, message_id: 'm_r1', status: 'completed' },
+        },
+      );
+      const regRep = await wReg.read();
+      expect(regRep.failure).toBe('region');
+      expect(regRep.errorText).toContain('地区限制');
+      wReg.close();
+    } finally {
+      await fs.rm(tmpDirV7, { recursive: true, force: true });
+    }
+
     // 5) Timestamp formatting helper
     const refNow = new Date(2027, 0, 2, 12, 0, 0);
     const sameDayIso = new Date(2027, 0, 2, 10, 2, 49).toISOString();

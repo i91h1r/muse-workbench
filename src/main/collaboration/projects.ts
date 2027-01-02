@@ -4,7 +4,7 @@ import { basename, extname, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   CAPABILITIES_NAME, CLI_WORKER_COMMANDS, CLI_WORKER_KINDS, CLI_WORKER_LABELS,
-  CONFIG_NAME as CONFIG, GUIDE_NAME, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
+  CONFIG_NAME as CONFIG, GUIDE_NAME, isMuseRegionRestrictedText, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
   type CliWorkersSettings, type DeliverableMediaKind, type DeskState, type ProjectCapabilitiesSnapshot, type ProjectChoice, type ProjectConfig,
   type ProjectTask, type ProjectView, type PublicUpload, type TaskInput, type TaskUpdate, type DeskAction, type DialogueTarget,
   type SendResult, type DialogueProbe, type AgentSettings, type AgentName, type PoolInput, museLimitKind, limitLabels,
@@ -19,7 +19,7 @@ import { checkWorkflow, fileHash, hash, issue, referenceStamp, stage, successor,
 import { directory, inspectPath, message, readSmall, saveFile, validateConfig, validateTask } from './files';
 import { detectMediaFromMagicBytes } from '../downloads/pageMediaScanner';
 import { dialogueGuide, guide, originalGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide, v9Guide, v10Guide } from './guide';
-import { confirmedQuotaFailure, manualReply, nextDialogue, observe, stopReason, validateDialogue, type ReadDialogue, type Subscription } from './dialogue';
+import { confirmedQuotaFailure, confirmedRegionRestrictionFailure, manualReply, nextDialogue, observe, stopReason, validateDialogue, type ReadDialogue, type Subscription } from './dialogue';
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 type Project = Pick<ProjectView, 'config' | 'root' | 'paused' | 'agents' | 'pool' | 'cliWorkers'>;
@@ -323,12 +323,41 @@ export class ProjectDesk {
   async setPool(root:string, input:PoolInput) {
     const project=this.projects.find(p=>p.root===root);
     if (!project || project.paused) throw new Error('请先恢复项目收件');
-    if (this.pool.inUse(root)) throw new Error('后台仍有制作任务，请等待本轮结束后调整账号池');
+    const prevPool = project.pool;
+    if (this.pool.inUse(root)) {
+      if (Boolean(input.protocolOnly) !== Boolean(prevPool?.protocolOnly)) {
+        throw new Error('后台仍有制作任务，切换纯协议模式请等待本轮结束');
+      }
+      const nextServiceIds = new Set((input.services ?? []).map((s) => s.id).filter(Boolean));
+      const busyRemovedService = (prevPool?.services ?? []).find(
+        (s) => !nextServiceIds.has(s.id) && this.pool.occupied(s.id),
+      );
+      if (busyRemovedService) {
+        throw new Error(`服务「${busyRemovedService.name}」正在执行任务，请等待完成后再移除`);
+      }
+    }
     // 保存授权之前先登记已有文件，不能因新增连接把它们当成新订单。
     const view=(await this.scan()).projects.find(p=>p.root===root)!;
     if (view.errors.length) throw new Error('请先处理项目文件错误');
     if (input.protocolOnly && this.routes.some(r=>r.root===root)) throw new Error('启用纯协议制作前，请关闭此项目的网页自动提交');
-    project.pool=this.pool.configure(input,project.pool);
+    project.pool=this.pool.configure(input, prevPool);
+    // 允许运行中热增删账号和并发数：正在生成中的租约不受打断，已取消勾选的账号立即从排队/重建任务的允许集移除；
+    // 新增勾选的账号不追溯加入已排队的旧任务，保持既有权限边界。
+    const live = this.activeJobs.get(root);
+    if (live) {
+      const activeAllowedIds = new Set([
+        ...project.pool.members,
+        ...(project.pool.services ?? []).map((s) => s.id),
+      ]);
+      for (const job of live.values()) {
+        if (!job.allowed) continue;
+        for (const id of [...job.allowed]) {
+          if (!activeAllowedIds.has(id)) {
+            job.allowed.delete(id);
+          }
+        }
+      }
+    }
     this.save();
     await this.syncProjectCapabilities(project, undefined, undefined, true);
   }
@@ -1320,6 +1349,33 @@ export class ProjectDesk {
         state:sub.state==='sent'?'sent':'held',reason,attempts:[{account:l.account,reason,at:workflow.at}]}});
       finish();
     };
+    const regionRestricted = async (muse?: ProjectTask['muse'], errorText?: string) => {
+      const textHint = errorText || muse?.replies.at(-1)?.text;
+      this.pool.recordRegionRestriction(l.id, { taskKind, errorText: textHint });
+      const reason = taskKind === 'video' ? '当前账号受地区限制，无法生成视频' : '当前账号所在地区受限，无法生成';
+      job.allowed!.delete(l.id);
+      this.pool.forget(project, task);
+      const hasBackup = this.pool.available(project, task, job.allowed!).length > 0;
+      const workflow = stage(
+        project,
+        hasBackup ? 'rebuild' : 'no_account',
+        hasBackup ? `${reason}，已自动隔离并换号` : `${reason}，等待其他可用账号`,
+        task.agent,
+      );
+      job.ticket = workflow.ticket;
+      await this.writeReceipt(project, task, {
+        muse,
+        workflow,
+        updatedAt: workflow.at,
+        submission: {
+          ...sub,
+          state: sub.state === 'sent' ? 'sent' : 'held',
+          reason,
+          attempts: [{ account: l.account, reason, at: workflow.at }],
+        },
+      });
+      finish();
+    };
     if (sub.state==='queued') {
       const check=l.inspection;
       if (l.error || !check || check.state!=='ready') {
@@ -1349,9 +1405,11 @@ export class ProjectDesk {
         return;
       }
       if (result==='quota') return quota(undefined, l.result?.retryAt, l.result?.errorText);
-      if (result==='login' || result==='rate') {
+      if (result==='login' || result==='rate' || result==='offline') {
         this.pool.update(l,result);
-        for (const agent of Object.keys(project.agents??{}) as AgentName[]) this.agents.start(project,task,agent,result);
+        if (result !== 'offline') {
+          for (const agent of Object.keys(project.agents??{}) as AgentName[]) this.agents.start(project,task,agent,result);
+        }
         await this.writeReceipt(project,task,{submission:{state:'queued'}});
         finish();
         return;
@@ -1382,6 +1440,7 @@ export class ProjectDesk {
     if (report) {
       const {sample,progress,failure,retryAt,errorText,settled,noMediaReply}=report;
       if (failure==='quota') return quota(undefined, retryAt, errorText);
+      if (failure==='region') return regionRestricted(undefined, errorText);
       if (failure) {
         if (failure==='login') this.pool.update(l,'login');
         else if (failure==='rate') this.pool.update(l,'rate');
@@ -1393,8 +1452,11 @@ export class ProjectDesk {
       if (progress!==undefined && task.submission?.progress!==progress) {
         await this.writeReceipt(project,task,{submission:{...task.submission!,progress}});
       }
+      const sampleIsRegionRestricted = Boolean(
+        sample && 'text' in sample && !sample.media.length && isMuseRegionRestrictedText(sample.text),
+      );
       if (sample && ('approval' in sample || 'limit' in sample && sample.kind!=='quota' ||
-          'text' in sample && (sample.media.length || sample.options.length))) l.preventRetry=true;
+          'text' in sample && (sample.media.length || (sample.options.length && !sampleIsRegionRestricted)))) l.preventRetry=true;
       const content=sample && 'text' in sample;
       const stable=content && !sample.streaming && (task.pool==='api' || Boolean(settled) || Boolean(noMediaReply) || l.sample===json(sample));
       l.sample=content && !sample.streaming?json(sample):undefined;
@@ -1402,10 +1464,14 @@ export class ProjectDesk {
         const prevMuseState = task.muse?.state;
         const next=nextDialogue(task.muse,sample,'muse');
         if (next && !l.preventRetry && stable && confirmedQuotaFailure(next)) return quota(next);
+        if (next && !l.preventRetry && stable && confirmedRegionRestrictionFailure(next)) return regionRestricted(next);
         if (noMediaReply && next) {
           const replyText = next.replies.at(-1)?.text ?? '';
           if (!l.preventRetry && (next.limitKind === 'quota' || museLimitKind(replyText) === 'quota')) {
             return quota(next, parseQuotaRetryAtFromText(replyText), replyText);
+          }
+          if (!l.preventRetry && isMuseRegionRestrictedText(replyText)) {
+            return regionRestricted(next, replyText);
           }
           const reason = 'Muse 回复了建议或说明，未生成目标成品（已回传给助手）';
           await this.writeReceipt(project, task, {
@@ -1419,6 +1485,25 @@ export class ProjectDesk {
             summary: next.replies.at(-1)?.text.slice(0, 90) || reason,
             taskTitle: task.title,
           });
+          finish();
+          return;
+        }
+        if (next?.state === 'awaiting_decision' && settled) {
+          const reason = 'Muse 给出了选项，等待决策（已回传给助手）';
+          await this.writeReceipt(project, task, {
+            muse: next,
+            submission: { ...task.submission!, reason },
+          });
+          if (prevMuseState !== 'awaiting_decision') {
+            const optPreview = next.replies.at(-1)?.options.slice(0, 2).join(' / ') || '';
+            this.host?.onAttention?.({
+              accountId: l.id,
+              accountName: l.account,
+              kind: 'awaiting_decision',
+              summary: optPreview ? `给出了选项：${optPreview}` : 'Muse 给出了建议或选项，等待确认',
+              taskTitle: task.title,
+            });
+          }
           finish();
           return;
         }

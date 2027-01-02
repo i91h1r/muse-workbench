@@ -868,7 +868,7 @@ if (!gotSingleLock) {
     };
     ctx.onAccountSessionReset = clearSeenQuotaForAccount;
     ctx.getGlobalPoolMembers = (accountIds) => projects.desk.getGlobalPoolStatus(accountIds);
-    ctx.clearPoolCooldown = (accountId) => projects.desk.clearPoolCooldown(accountId);
+    ctx.clearPoolCooldown = (accountId, onlyStates) => projects.desk.clearPoolCooldown(accountId, onlyStates);
 
     const focusAccountFromNotification = (accountId: string, tabId?: string): void => {
       museTaskTracker.markAccountViewed(accountId);

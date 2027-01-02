@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 import { compareAccountNamesNaturally } from '../../shared/accountNaming';
+import type { MemberState } from '../../shared/collaboration';
 import { IPC_CHANNELS } from '../../shared/ipc';
 import { formatShortNodeName } from '../../shared/nodeDisplay';
 import type { MuseAutoLoginStartInput } from '../../shared/museBatchImport';
@@ -52,7 +53,7 @@ export interface MainHandlerContext {
   authWatcher?: MuseAuthWatcher;
   autoLoginManager?: MuseAutoLoginManager;
   getGlobalPoolMembers?: (accountIds: string[]) => Record<string, AccountPoolMemberStatus>;
-  clearPoolCooldown?: (accountId: string) => boolean;
+  clearPoolCooldown?: (accountId: string, onlyStates?: readonly MemberState[]) => boolean;
   onAccountSessionReset?: (accountId: string) => void;
   getMainWindow: () => BrowserWindow | null;
   getMihomoBinaryPath: () => string;
@@ -158,9 +159,18 @@ export function registerIpcHandlers(ctx: MainHandlerContext): void {
         return { ok: false, error: '账号名称不能为空' };
       }
       const isNew = !input.id;
+      const prevAccount = input.id ? ctx.repos.getAccount(input.id) : null;
       const saved = ctx.repos.upsertAccount(input);
       if (isNew) {
         ctx.repos.addAccountToGlobalPool(saved.id);
+      }
+      const proxyChanged =
+        Boolean(prevAccount) &&
+        (prevAccount!.proxyMode !== saved.proxyMode ||
+          prevAccount!.boundNodeName !== saved.boundNodeName ||
+          prevAccount!.manualProxyId !== saved.manualProxyId);
+      if (proxyChanged) {
+        ctx.clearPoolCooldown?.(saved.id, ['blocked', 'offline']);
       }
       const manualProxies = ctx.repos.listManualProxies();
       const targetNode = resolveAccountTargetNodeName(
@@ -329,6 +339,7 @@ export function registerIpcHandlers(ctx: MainHandlerContext): void {
       for (const [accId, nodeName] of assigned.entries()) {
         const acc = ctx.repos.getAccount(accId);
         if (!acc) continue;
+        const proxyChanged = acc.proxyMode !== 'node' || acc.boundNodeName !== nodeName;
         ctx.repos.upsertAccount({
           id: acc.id,
           name: acc.name,
@@ -338,6 +349,9 @@ export function registerIpcHandlers(ctx: MainHandlerContext): void {
           proxyMode: 'node',
           boundNodeName: nodeName,
         });
+        if (proxyChanged) {
+          ctx.clearPoolCooldown?.(accId, ['blocked', 'offline']);
+        }
         const assignRes = await ctx.mihomo.assignAccountNode(accId, nodeName);
         if (assignRes.reloaded) anyReloaded = true;
         if (assignRes.ok) {

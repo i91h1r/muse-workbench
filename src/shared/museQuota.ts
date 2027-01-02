@@ -101,6 +101,12 @@ export interface AccountPoolMemberStatus {
   quotaScope?: 'all' | 'video';
   /** 限额观察期时间戳（复检冷却到期后、真正交付新视频前用于调度降权与递增退避） */
   quotaProbationAt?: number;
+  /** 阻断细类（如地区限制） */
+  blockedKind?: 'region';
+  /** 阻断作用范围：'video' = 仅阻断视频任务，'all' = 全类型阻断 */
+  blockedScope?: 'all' | 'video';
+  /** 阻断原因摘要 */
+  blockedReason?: string;
   task?: string;
   projectRoot?: string;
   projectName?: string;
@@ -527,6 +533,21 @@ export function formatQuotaLimitBadge(
       ? `预计 ${targetTime} 恢复`
       : `官方未返恢复时间 · ${targetTime} 复检`;
   return triggered ? `视频限额受限 · ${triggered} · ${recovery}` : `视频限额受限 · ${recovery}`;
+}
+
+export function formatRegionBlockBadge(
+  member: Pick<AccountPoolMemberStatus, 'state' | 'retryAt' | 'blockedKind' | 'blockedScope'>,
+  nowMs = Date.now(),
+): string | null {
+  if (
+    member.state !== 'blocked' ||
+    member.blockedKind !== 'region' ||
+    !member.retryAt ||
+    member.retryAt <= nowMs
+  ) {
+    return null;
+  }
+  return member.blockedScope === 'video' ? '地区限制 · 暂停视频接单' : '地区限制 · 暂停接单';
 }
 
 export function summarizeMuseQuota(

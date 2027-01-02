@@ -30,6 +30,7 @@ import {
   formatCompactDateTime,
   formatQuotaLimitBadge,
   formatQuotaResetCountdown,
+  formatRegionBlockBadge,
   isAccountInGlobalPool,
   QUOTA_SOURCE_LABELS,
   quotaScheduleScore,
@@ -1083,7 +1084,15 @@ export const AccountPoolView: React.FC<AccountPoolViewProps> = ({
                           <div className="flex items-center gap-2 flex-wrap justify-end">
                             <span
                               title={
-                                member.state === 'quota'
+                                member.state === 'blocked' && member.blockedKind === 'region'
+                                  ? [
+                                      member.blockedReason || '当前账号所在国家/地区受限',
+                                      member.blockedScope === 'video'
+                                        ? '已自动隔离视频接单，生图与配音仍可正常使用'
+                                        : '已自动暂停该账号后台接单',
+                                      '更换该账号的代理节点、重新登录或点击右侧「解除限制」后自动恢复',
+                                    ].join('\n')
+                                  : member.state === 'quota'
                                   ? [
                                       member.quotaTriggeredAt
                                         ? `触发时间：${formatCompactDateTime(member.quotaTriggeredAt, now)}`
@@ -1109,7 +1118,8 @@ export const AccountPoolView: React.FC<AccountPoolViewProps> = ({
                               className="px-2 py-0.5 rounded-full bg-[#FFE6EE] text-[#C93352] text-[10.5px] font-extrabold inline-flex items-center gap-1"
                             >
                               <Clock className="w-3 h-3 shrink-0" />
-                              {formatQuotaLimitBadge(member, now) ??
+                              {formatRegionBlockBadge(member, now) ??
+                                formatQuotaLimitBadge(member, now) ??
                                 `${POOL_STATE_LABELS[member.state]}至 ${formatCooldownUntil(member.retryAt, now)}`}
                             </span>
                             <button
@@ -1118,7 +1128,7 @@ export const AccountPoolView: React.FC<AccountPoolViewProps> = ({
                               className="text-[10.5px] font-bold text-[#594AE0] hover:underline inline-flex items-center gap-0.5 shrink-0"
                             >
                               <RotateCcw className="w-2.5 h-2.5" />
-                              解除冷却
+                              {member.state === 'blocked' && member.blockedKind === 'region' ? '解除限制' : '解除冷却'}
                             </button>
                           </div>
                         ) : member?.quotaProbationAt ? (

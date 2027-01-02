@@ -443,9 +443,14 @@ export class MuseCvmUnsupportedError extends Error {
 }
 
 export class MuseProtocolError extends Error {
-  constructor(message: string) {
+  /** false 表示本地 Noise 请求分片尚未全部写出，服务端不可能收到完整请求 */
+  readonly framesSentComplete?: boolean;
+  constructor(message: string, opts?: { framesSentComplete?: boolean }) {
     super(message);
     this.name = 'MuseProtocolError';
+    if (opts?.framesSentComplete !== undefined) {
+      this.framesSentComplete = opts.framesSentComplete;
+    }
   }
 }
 
@@ -1904,6 +1909,9 @@ export class HatchNoiseClient {
   private readonly responses = new Map<number, LogicalResponse>();
   private sendChain: Promise<void> = Promise.resolve();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastRxAt = Date.now();
+  private pingFailures = 0;
+  private sendingRequests = 0;
   private closed = false;
   private subEnded = false;
   private disconnectError: Error | null = null;
@@ -2053,21 +2061,30 @@ export class HatchNoiseClient {
       }
     });
 
-    let pingFailures = 0;
+    this.lastRxAt = Date.now();
+    this.pingFailures = 0;
     this.heartbeatTimer = setInterval(() => {
-      if (!this.closed) {
-        void this.request('POST', '/api/ping', { presence: 'active' }, 15_000)
-          .then(() => {
-            pingFailures = 0;
-          })
-          .catch(() => {
-            pingFailures += 1;
-            if (pingFailures >= 3 && !this.closed) {
-              this.disconnectError = new MuseProtocolError('Noise 隧道心跳连续超时，连接已断开');
-              this.close();
-            }
-          });
+      if (this.closed) return;
+      // 正在大包发送或近期已有服务端加密帧到达时，隧道处于活跃状态，跳过心跳探测避免慢上传期间误杀连接
+      if (this.sendingRequests > 0 || Date.now() - this.lastRxAt < 25_000) {
+        this.pingFailures = 0;
+        return;
       }
+      void this.request('POST', '/api/ping', { presence: 'active' }, 15_000)
+        .then(() => {
+          this.pingFailures = 0;
+        })
+        .catch(() => {
+          if (this.sendingRequests > 0 || Date.now() - this.lastRxAt < 25_000) {
+            this.pingFailures = 0;
+            return;
+          }
+          this.pingFailures += 1;
+          if (this.pingFailures >= 3 && !this.closed) {
+            this.disconnectError = new MuseProtocolError('Noise 隧道心跳连续超时，连接已断开');
+            this.close();
+          }
+        });
     }, 30_000);
   }
 
@@ -2075,6 +2092,8 @@ export class HatchNoiseClient {
     try {
       if (!this.recvCipher) return;
       const decrypted = this.recvCipher.decrypt(Buffer.alloc(0), encrypted);
+      this.lastRxAt = Date.now();
+      this.pingFailures = 0;
       const transport = decodeNoiseTransportFrame(decrypted);
       const rawServiceResp = this.reassembler.push(transport);
       if (!rawServiceResp) return;
@@ -2153,11 +2172,19 @@ export class HatchNoiseClient {
     service = SERVICE_DAEMON,
   ): Promise<number> {
     if (!this.ws || this.closed) {
-      throw this.disconnectError ?? new MuseProtocolError('Noise 通道未连接');
+      throw new MuseProtocolError(
+        this.disconnectError?.message || 'Noise 通道未连接',
+        { framesSentComplete: false },
+      );
     }
     let assignedId = 0;
     const op = this.sendChain.then(async () => {
-      if (!this.ws || this.closed) throw this.disconnectError ?? new MuseProtocolError('Noise 通道已关闭');
+      if (!this.ws || this.closed) {
+        throw new MuseProtocolError(
+          this.disconnectError?.message || 'Noise 通道已关闭',
+          { framesSentComplete: false },
+        );
+      }
       const streamId = this.nextStreamId++;
       assignedId = streamId;
       if (isSubscribe) this.subStreamId = streamId;
@@ -2187,8 +2214,17 @@ export class HatchNoiseClient {
         request: { verb: method, path: reqPath, headers, body: bodyBuf, endBody: !stream },
       });
       const sr = encodeServiceRequest(service, sf);
-      for (const frame of this.packServiceRequest(sr)) {
-        await this.ws.sendBinary(frame);
+      const frames = this.packServiceRequest(sr);
+      this.sendingRequests += 1;
+      try {
+        for (const frame of frames) {
+          await this.ws.sendBinary(frame);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new MuseProtocolError(msg, { framesSentComplete: false });
+      } finally {
+        this.sendingRequests = Math.max(0, this.sendingRequests - 1);
       }
     });
     this.sendChain = op.catch(() => {});
@@ -2352,6 +2388,12 @@ export class HatchNoiseClient {
           },
           60_000,
         );
+        if (res.status === 401 || res.status === 403) {
+          throw new MuseProtocolAuthError(`fs.write 返回 HTTP ${res.status}`);
+        }
+        if (res.status === 429) {
+          throw new MuseProtocolRateLimitError('fs.write 返回 HTTP 429 限流');
+        }
         if (res.status !== 200) {
           throw new MuseProtocolError(`fs.write 返回 HTTP ${res.status}`);
         }

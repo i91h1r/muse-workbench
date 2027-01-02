@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import {
+  isMuseRegionRestrictedText,
   museLimitKind,
   outputMediaKind,
   type DeliverableMediaKind,
@@ -14,6 +15,7 @@ import {
   HatchNoiseClient,
   MuseCvmUnsupportedError,
   MuseProtocolAuthError,
+  MuseProtocolError,
   MuseProtocolProxyError,
   MuseProtocolRateLimitError,
   ONE_TAP_COOKIE,
@@ -23,13 +25,17 @@ import {
   type SentinelApprovalItem,
 } from './noiseClient';
 
-const INLINE_TOTAL_BUDGET_BYTES = 7 * 1024 * 1024;
+// 单次 /chat/stream 内联附件总上限压低到 1 MiB（Base64 约 1.33 MiB，仅 ~21 个 Noise 帧）：
+// 多图/大图优先通过 512 KB 分片 /fs/write 落盘再以 file_ref 提交，避免慢上传节点把 /chat/stream 撑超时触发 uncertain。
+const INLINE_TOTAL_BUDGET_BYTES = 1 * 1024 * 1024;
 const PROTOCOL_MAX_UPLOAD_BYTES = 128 * 1024 * 1024;
 const PRESENTATION_GRACE_MS = 35_000;
 const IDLE_TEXT_REPLY_GRACE_MS = 6_000;
 const SENTINEL_POLL_ACTIVE_MS = 3_000;
 const SENTINEL_POLL_BG_MS = 8_000;
 const SENTINEL_REQUEST_TIMEOUT_MS = 15_000;
+const CHAT_STREAM_REQUEST_TIMEOUT_MS = 90_000;
+const SUBMIT_VERIFY_WAIT_MS = 2_500;
 
 export interface ProtocolClientLike {
   capabilities: string[];
@@ -193,16 +199,16 @@ function shouldUploadAsFileRef(
   byteLen: number,
   inlineBytesUsed: number,
 ): boolean {
-  // 统一把单次 /chat/stream 内联附件总和控制在 7 MiB 内（Base64 约 9.3 MiB <= 150 个 Noise 分片，
-  // 严守 Noise 256 分片上限与 Muse 上游 8 MiB 单请求安全线），超出部分一律走 /fs/write file_ref
+  // 统一把单次 /chat/stream 内联附件总和控制在 1 MiB 内，超出部分一律先走 512 KB 分片 /fs/write file_ref
   return inlineBytesUsed + byteLen > INLINE_TOTAL_BUDGET_BYTES;
 }
 
-function detectFailureKind(text: string): 'quota' | 'rate' | 'request' | null {
+function detectFailureKind(text: string): 'quota' | 'rate' | 'request' | 'region' | null {
   const kind = museLimitKind(text);
   if (kind === 'quota') return 'quota';
   if (kind === 'rate') return 'rate';
   if (kind === 'request') return 'request';
+  if (isMuseRegionRestrictedText(text)) return 'region';
   return null;
 }
 
@@ -443,6 +449,7 @@ export interface NativeProtocolWorkerOptions {
   userAgent: string;
   acceptLanguage: string;
   maxGenerationMs?: number;
+  submitVerifyWaitMs?: number;
   openFallbackPage?: () => Promise<PoolWorker>;
   openAccountPage?: () => void;
   clientFactory?: (opts: HatchNoiseClientOptions) => ProtocolClientLike;
@@ -469,6 +476,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   const textParts: string[] = [];
   const candidates: GeneratedMediaCandidate[] = [];
   const extractedOptions: string[] = [];
+  const bufferedEvents: Array<Record<string, unknown>> = [];
   let pendingApproval: PublicUpload | null = null;
   let externalApproval: PublicUpload | null = null;
   let pendingSentinelApprovals: SentinelApprovalItem[] = [];
@@ -487,7 +495,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   let done = false;
   let doneAt = 0;
   let progress = 15;
-  let terminalFailure: 'quota' | 'login' | 'rate' | 'failed' | null = null;
+  let terminalFailure: 'quota' | 'login' | 'rate' | 'region' | 'failed' | null = null;
   let terminalRetryAt: number | undefined;
   let terminalErrorText: string | undefined;
   let selectedResourcePath: string | null = null;
@@ -501,6 +509,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   // 生产环境不对慢速生成或长视频设固定时长上限，仅依靠 Muse 状态事件与 Noise 心跳保活判活；
   // 若调用方/单测显式传入 maxGenerationMs，则按其执行。
   const maxGenerationMs = opts.maxGenerationMs ?? Number.POSITIVE_INFINITY;
+  const submitVerifyWaitMs = opts.submitVerifyWaitMs ?? SUBMIT_VERIFY_WAIT_MS;
 
   const ensureClient = async (): Promise<ProtocolClientLike> => {
     if (closed) throw new Error('后台任务已取消');
@@ -581,6 +590,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     textParts.length = 0;
     candidates.length = 0;
     extractedOptions.length = 0;
+    bufferedEvents.length = 0;
     pendingApproval = null;
     externalApproval = null;
     pendingSentinelApprovals = [];
@@ -683,9 +693,61 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     }
   };
 
+  const eventMatchesNodeId = (event: Record<string, unknown>, targetNodeId: string): boolean => {
+    const payload = event.payload;
+    if (!payload || typeof payload !== 'object') return false;
+    const ctx = (payload as Record<string, unknown>).chat_context as Record<string, unknown> | undefined;
+    return typeof ctx?.device_id === 'string' && ctx.device_id === targetNodeId;
+  };
+
+  /**
+   * 当 /chat/stream 在分片已写出后遇到响应超时、断流或 5xx 时，
+   * 先检查现有事件流，必要时重连一次拉取 /chat/subscribe 回放核对本轮 node_id：
+   * 只要观测到匹配 device_id === nodeId 的事件，即可 100% 确认已送达并无感恢复为 sent。
+   */
+  const verifySubmittedTurnByNodeId = async (
+    currentClient: ProtocolClientLike,
+    targetNodeId: string,
+  ): Promise<boolean> => {
+    const pollClient = async (target: ProtocolClientLike): Promise<boolean> => {
+      const deadline = Date.now() + submitVerifyWaitMs;
+      while (!closed) {
+        const drained = target.drainEvents();
+        if (drained.length > 0) {
+          bufferedEvents.push(...drained);
+          if (drained.some((evt) => eventMatchesNodeId(evt, targetNodeId))) {
+            return true;
+          }
+        }
+        if (target.isClosed() || Date.now() >= deadline) return false;
+        await new Promise((r) => setTimeout(r, Math.min(150, Math.max(10, deadline - Date.now()))));
+      }
+      return false;
+    };
+
+    if (!currentClient.isClosed()) {
+      if (await pollClient(currentClient)) return true;
+    }
+    if (closed) return false;
+    try {
+      if (client === currentClient) {
+        client.close();
+        client = null;
+      } else {
+        currentClient.close();
+      }
+      const freshClient = await ensureClient();
+      return await pollClient(freshClient);
+    } catch {
+      return false;
+    }
+  };
+
   const ingestEvents = () => {
     if (!client || !submitted) return;
-    const events = client.drainEvents();
+    const drained = client.drainEvents();
+    const events =
+      bufferedEvents.length > 0 ? [...bufferedEvents.splice(0, bufferedEvents.length), ...drained] : drained;
     for (const event of events) {
       const seq = event.seq;
       if (typeof seq === 'number' || typeof seq === 'string') {
@@ -892,10 +954,17 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         ].join(' ');
         if (status && status !== 'completed') {
           const failureKind = detectFailureKind(errText);
-          terminalFailure = failureKind === 'quota' ? 'quota' : failureKind === 'rate' ? 'rate' : 'failed';
-          if (failureKind === 'quota') {
-            terminalErrorText = errText.trim().slice(0, 240);
-            terminalRetryAt = parseQuotaRetryAtFromText(errText);
+          terminalFailure =
+            failureKind === 'quota'
+              ? 'quota'
+              : failureKind === 'rate'
+                ? 'rate'
+                : failureKind === 'region'
+                  ? 'region'
+                  : 'failed';
+          if (failureKind === 'quota' || failureKind === 'region') {
+            terminalErrorText = errText.trim().slice(0, 480);
+            if (failureKind === 'quota') terminalRetryAt = parseQuotaRetryAtFromText(errText);
           }
           continue;
         }
@@ -974,8 +1043,11 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         if (shouldUploadAsFileRef(raw.length, inlineBytesUsed)) {
           try {
             items.push(await activeClient.uploadFileRef(raw, file.type, file.name));
-          } catch {
-            return { state: 'attachment' };
+          } catch (err) {
+            if (err instanceof MuseProtocolAuthError) return { state: 'login' };
+            if (err instanceof MuseProtocolRateLimitError) return { state: 'rate' };
+            // /fs/write 发生在 /chat/stream 之前，此时 100% 未向 Muse 发送任务；标记节点离线以便账号池自动换健康号重排
+            return { state: 'offline' };
           }
         } else {
           inlineBytesUsed += raw.length;
@@ -1006,7 +1078,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           'POST',
           '/chat/stream',
           { items, node_id: nodeId, capabilities: {} },
-          60_000,
+          CHAT_STREAM_REQUEST_TIMEOUT_MS,
         );
         if (res.status === 401 || res.status === 403) return { state: 'login' };
         if (res.status !== 200) {
@@ -1018,18 +1090,35 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
             return {
               state: 'quota',
               ...(retryAt ? { retryAt } : {}),
-              errorText: bodyText.trim().slice(0, 240),
+              errorText: bodyText.trim().slice(0, 480),
             };
           }
           if (res.status === 429 || limit === 'rate') {
             return { state: 'rate', ...(headerRetryAt ? { retryAt: headerRetryAt } : {}) };
           }
-          return { state: res.status >= 500 ? 'uncertain' : 'blocked' };
+          if (res.status >= 500) {
+            if (await verifySubmittedTurnByNodeId(activeClient, nodeId)) {
+              submitted = true;
+              submittedAt = Date.now();
+              return { state: 'sent' };
+            }
+            return { state: 'uncertain' };
+          }
+          return { state: 'blocked' };
         }
         submitted = true;
         submittedAt = Date.now();
         return { state: 'sent' };
-      } catch {
+      } catch (err) {
+        // Noise 分片尚未完整写出前就断线，服务端重组器绝不可能收到完整请求，可安全换号重排
+        if (err instanceof MuseProtocolError && err.framesSentComplete === false) {
+          return { state: 'offline' };
+        }
+        if (await verifySubmittedTurnByNodeId(activeClient, nodeId)) {
+          submitted = true;
+          submittedAt = Date.now();
+          return { state: 'sent' };
+        }
         return { state: 'uncertain' };
       }
     },
@@ -1094,6 +1183,13 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         }
         if (limit === 'rate') {
           return { sample: null, failure: 'rate' };
+        }
+        if (limit === 'region') {
+          return {
+            sample: null,
+            failure: 'region',
+            errorText: fullText.slice(0, 480),
+          };
         }
         if (limit === 'request') {
           return { sample: null, failure: 'failed' };

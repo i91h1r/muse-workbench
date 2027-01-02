@@ -456,4 +456,207 @@ describe('Quota-aware ProductionPool scheduling & global account pool persistenc
       nowSpy.mockRestore();
     }
   });
+
+  it('auto-isolates region-restricted video accounts, allows image tasks, clears on node change without wiping quota, supports hot setPool, and releases awaiting_decision slots', async () => {
+    const { isMuseRegionRestrictedText } = await import('../../src/shared/collaboration');
+    const { formatRegionBlockBadge } = await import('../../src/shared/museQuota');
+    const { confirmedRegionRestrictionFailure, nextDialogue } = await import('../../src/main/collaboration/dialogue');
+
+    const muse16Reply =
+      '这段没生成出来，如实报卡点：视频生成工具返回了明确的地区限制，当前账号所在国家/地区无法使用视频生成功能，不是临时故障，重试也不会恢复。如果你愿意，我可以先按同一构图生成一张静态关键帧图。';
+    expect(isMuseRegionRestrictedText(muse16Reply)).toBe(true);
+    expect(isMuseRegionRestrictedText('Video generation is not available in your country/region.')).toBe(true);
+    expect(isMuseRegionRestrictedText('お住まいの地域では動画生成を利用できません。')).toBe(true);
+    expect(isMuseRegionRestrictedText('현재 국가/지역에서는 동영상 생성을 사용할 수 없습니다.')).toBe(true);
+    expect(isMuseRegionRestrictedText('In Ihrer Region nicht verfügbar.')).toBe(true);
+    expect(isMuseRegionRestrictedText('Non disponible dans votre région.')).toBe(true);
+    expect(isMuseRegionRestrictedText('Недоступно в вашем регионе.')).toBe(true);
+    expect(isMuseRegionRestrictedText('该账号没有地区限制，可以正常生成视频。')).toBe(false);
+    expect(isMuseRegionRestrictedText('No region restriction applies here.')).toBe(false);
+
+    const dlgRegion = nextDialogue(
+      undefined,
+      {
+        text: muse16Reply,
+        options: ['先按同一构图生成一张静态关键帧图', '把视频生成不可用反馈给 Muse 团队'],
+        expires: [],
+        media: [],
+        streaming: false,
+      },
+      'muse',
+    );
+    expect(confirmedRegionRestrictionFailure(dlgRegion!)).toBe(true);
+
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4z8DwHwAFAAH/F1FwBgAAAABJRU5ErkJggg==',
+      'base64',
+    );
+    const quotas: Record<string, MuseQuotaSnapshot> = {
+      '16': makeQuota('16', 5), // 95% left
+      '1': makeQuota('1', 20), // 80% left
+      '3': makeQuota('3', 25), // 75% left
+    };
+    const pickedVideos: string[] = [];
+    const pickedImages: string[] = [];
+    let holdAcc1 = false;
+    let triggerDecisionOn3 = false;
+    let submitOfflineOnceOn16 = false;
+    let regionBlock16 = true;
+
+    const host: PoolHost = {
+      name: (id) => `Muse-${id}`,
+      quotaOf: (id) => quotas[id],
+      open: async (id, shot) => {
+        const isImg = shot.output.endsWith('.png');
+        if (isImg) pickedImages.push(id);
+        else pickedVideos.push(id);
+        return {
+          inspect: async () => ({ state: 'ready', preview }),
+          submit: async () => {
+            if (id === '16' && submitOfflineOnceOn16) {
+              submitOfflineOnceOn16 = false;
+              return { state: 'offline' };
+            }
+            return { state: 'sent' };
+          },
+          read: async () => {
+            if (isImg) {
+              return { sample: { ...preview, text: '图片完成', media: [{ kind: 'image' as const, label: 'img.png' }] } };
+            }
+            if (id === '16' && regionBlock16) {
+              // Simulate Muse-16 returning region restriction WITH interactive fallback options
+              return {
+                settled: true,
+                sample: {
+                  ...preview,
+                  text: muse16Reply,
+                  options: ['先按同一构图生成一张静态关键帧图', '把视频生成不可用反馈给 Muse 团队'],
+                },
+              };
+            }
+            if (id === '3' && triggerDecisionOn3) {
+              return {
+                settled: true,
+                sample: {
+                  ...preview,
+                  text: '请选择镜头节奏方案',
+                  options: ['慢摇 5 秒', '快切 3 秒'],
+                },
+              };
+            }
+            if (id === '1' && holdAcc1) {
+              return { sample: { userTurn: true }, progress: 45 };
+            }
+            return { sample: success };
+          },
+          collect: async () =>
+            isImg ? pngBytes : Buffer.concat([clip, Buffer.from(`${shot.id}-${shot.version}-${id}`)]),
+          close: () => {},
+        };
+      },
+    };
+
+    const desk = new ProjectDesk(
+      db,
+      async (e) => ({
+        ticket: e.task.workflow?.ticket,
+        sha256: e.task.workflow?.sha256,
+        reason: '换号继续',
+        standalone: true,
+        references: e.task.references,
+        action: e.event === 'rebuild' ? 'rebuild' : 'accept',
+        prompt: e.task.prompt,
+      }),
+      host,
+    );
+    await desk.connect(root, cfg);
+    desk.setAgents(root, { Antigravity: 'test' });
+    await desk.setPool(root, { members: ['16', '1', '3'], parallel: 1 });
+    await writeFile(join(root, 'ref.png'), 'ref');
+
+    const submitShot = (id: string, output: string) =>
+      writeFile(
+        join(root, 'tasks', `${id}.json`),
+        JSON.stringify({
+          id,
+          version: 1,
+          agent: 'Antigravity',
+          dispatch: 'send',
+          context: 'portable',
+          pool: 'accounts',
+          title: id,
+          prompt: `镜头 ${id} 完整提示词`,
+          references: ['ref.png'],
+          output,
+        }),
+      );
+    const runScans = async (n: number) => {
+      for (let i = 0; i < n; i++) {
+        await desk.scan(async () => { throw new Error('no tabs'); }, async () => { throw new Error('no tabs'); });
+      }
+    };
+
+    // 1) S28.mp4 tries Muse-16 (95%) -> region restriction WITH options -> auto-isolates Muse-16 & auto-rebuilds onto Muse-1!
+    await submitShot('S28', 'S28.mp4');
+    await runScans(22);
+    expect(pickedVideos).toEqual(['16', '1']);
+    const st16 = desk.getGlobalPoolStatus(['16'])['16']!;
+    expect(st16.state).toBe('blocked');
+    expect(st16.blockedKind).toBe('region');
+    expect(st16.blockedScope).toBe('video');
+    expect(formatRegionBlockBadge(st16)).toBe('地区限制 · 暂停视频接单');
+
+    // 2) Image task still uses Muse-16 without clearing its video region block
+    await submitShot('IMG_R', 'IMG_R.png');
+    await runScans(12);
+    expect(pickedImages).toEqual(['16']);
+    expect(desk.getGlobalPoolStatus(['16'])['16']?.blockedKind).toBe('region');
+
+    // 3) Simulating proxy node change clears region block on Muse-16 without wiping quota on another account
+    desk.recordQuotaLimit('3', { source: 'pool', errorText: '过去 7 天视频额度窗口已满', taskKind: 'video' });
+    expect(desk.clearPoolCooldown('16', ['blocked', 'offline'])).toBe(true);
+    expect(desk.clearPoolCooldown('3', ['blocked', 'offline'])).toBe(false);
+    expect(desk.getGlobalPoolStatus(['16'])['16']?.state).toBe('ready');
+    expect(desk.getGlobalPoolStatus(['3'])['3']?.state).toBe('quota');
+    desk.clearPoolCooldown('3');
+
+    // 4) Pre-send offline failure on Muse-16 puts it in brief offline cooldown and seamlessly requeues onto Muse-1 (no uncertain!)
+    submitOfflineOnceOn16 = true;
+    await submitShot('S25', 'S25.mp4');
+    await runScans(16);
+    expect(pickedVideos).toEqual(['16', '1', '16', '1']);
+    expect(desk.getGlobalPoolStatus(['16'])['16']?.state).toBe('offline');
+    desk.clearPoolCooldown('16');
+
+    // 5) Hot setPool while Muse-1 is actively working + awaiting_decision immediately frees parallel slot
+    regionBlock16 = false;
+    quotas['1'] = makeQuota('1', 2); // Make Muse-1 highest remaining so S29 deterministically holds on Muse-1
+    holdAcc1 = true;
+    await desk.setPool(root, { members: ['1', '3', '16'], parallel: 1 });
+    await submitShot('S29', 'S29.mp4');
+    await runScans(6);
+    expect(desk.isAccountBusyInPool('1')).toBe(true);
+
+    // Hot-remove Muse-16 & bump parallel 1 -> 2 while Muse-1 is actively running!
+    await desk.setPool(root, { members: ['1', '3'], parallel: 2 });
+    triggerDecisionOn3 = true;
+    await submitShot('S30', 'S30.mp4');
+    await runScans(10);
+    // S30 hit awaiting_decision on Muse-3 and MUST immediately release Muse-3's lease while Muse-1 stays busy!
+    expect(desk.isAccountBusyInPool('1')).toBe(true);
+    expect(desk.isAccountBusyInPool('3')).toBe(false);
+    const s30View = (await desk.scan(async () => { throw new Error('no tabs'); }, async () => { throw new Error('no tabs'); })).projects[0].tasks.find((t) => t.id === 'S30');
+    expect(s30View?.muse?.state).toBe('awaiting_decision');
+
+    // S31 can immediately use freed Muse-3 while S29 finishes once unheld
+    triggerDecisionOn3 = false;
+    holdAcc1 = false;
+    await submitShot('S31', 'S31.mp4');
+    await runScans(16);
+    const finalTasks = (await desk.scan(async () => { throw new Error('no tabs'); }, async () => { throw new Error('no tabs'); })).projects[0].tasks;
+    expect(finalTasks.find((t) => t.id === 'S29')?.workflow?.phase).toBe('archived');
+    expect(finalTasks.find((t) => t.id === 'S31')?.workflow?.phase).toBe('archived');
+
+    desk.dispose();
+  });
 });
