@@ -41,6 +41,11 @@ const SUBMIT_VERIFY_WAIT_MS = 2_500;
 const MAX_READ_RECONNECTS = 6;
 const READ_RECONNECT_BASE_DELAY_MS = 1_500;
 const READ_RECONNECT_MAX_DELAY_MS = 15_000;
+const READ_RECONNECT_CONNECT_TIMEOUT_MS = 40_000;
+const RESUME_VERIFY_TIMEOUT_MS = 25_000;
+const MAX_DOWNLOAD_CHUNK_RETRIES = 5;
+const TRANSIENT_SERVER_ERROR_RE =
+  /(?:internal\s+(?:server\s+)?error|bad\s+gateway|gateway\s+timeout|\b50[0234]\b|timed?\s*out|timeout|upstream|temporarily|try\s+again|overloaded|service\s+unavailable)/i;
 const COMPLETED_SUCCESS_TEXT_RE =
   /(?<!生)成功(?!能)|已完成|已生成|已[产產]生|(?:生成|作成|処理|レンダリング|ダウンロード|変換)完了|生成しました|완료|생성되었|erfolgreich|terminé|completado|concluído|completato|успешно|\b(?:completed|successfully|succeeded)\b/i;
 
@@ -61,7 +66,12 @@ export interface ProtocolClientLike {
     mime: string,
     filename: string,
   ): Promise<{ type: 'file_ref'; mime_type: string; path: string; filename: string }>;
-  downloadBytes(resourcePath: string, maxBytes?: number): Promise<Uint8Array>;
+  downloadBytes(
+    resourcePath: string,
+    maxBytes?: number,
+    startOffset?: number,
+    onChunk?: (chunk: Buffer, nextOffset: number) => void,
+  ): Promise<Uint8Array>;
   listPendingApprovalsResult?(
     timeoutMs?: number,
   ): Promise<{ ok: true; items: SentinelApprovalItem[] } | { ok: false; status?: number; error: string }>;
@@ -460,6 +470,8 @@ export interface NativeProtocolWorkerOptions {
   submitVerifyWaitMs?: number;
   maxReadReconnects?: number;
   readReconnectDelayMs?: number;
+  readReconnectConnectTimeoutMs?: number;
+  resumeVerifyTimeoutMs?: number;
   openFallbackPage?: () => Promise<PoolWorker>;
   openAccountPage?: () => void;
   clientFactory?: (opts: HatchNoiseClientOptions) => ProtocolClientLike;
@@ -513,6 +525,11 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   let nextReadReconnectAt = 0;
   let lastDisconnectErr: Error | null = null;
   let reconnectedSinceLastIngest = false;
+  let resumedMode = false;
+  let resumedAt = 0;
+  let downloadPath = '';
+  let downloadOffset = 0;
+  let downloadChunks: Buffer[] = [];
   let settledSample: {
     text: string;
     options: string[];
@@ -526,8 +543,13 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
   const submitVerifyWaitMs = opts.submitVerifyWaitMs ?? SUBMIT_VERIFY_WAIT_MS;
   const maxReadReconnects = opts.maxReadReconnects ?? MAX_READ_RECONNECTS;
   const readReconnectDelayMs = opts.readReconnectDelayMs ?? READ_RECONNECT_BASE_DELAY_MS;
+  const readReconnectConnectTimeoutMs = opts.readReconnectConnectTimeoutMs ?? READ_RECONNECT_CONNECT_TIMEOUT_MS;
+  const resumeVerifyTimeoutMs = opts.resumeVerifyTimeoutMs ?? RESUME_VERIFY_TIMEOUT_MS;
 
-  const ensureClient = async (): Promise<ProtocolClientLike> => {
+  const ensureClient = async (connectOpts?: {
+    wakeVm?: boolean;
+    timeoutMs?: number;
+  }): Promise<ProtocolClientLike> => {
     if (closed) throw new Error('后台任务已取消');
     if (client && !client.isClosed()) return client;
     if (client) {
@@ -554,21 +576,40 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       userAgent: opts.userAgent,
       acceptLanguage: opts.acceptLanguage,
       onCookiesUpdated: opts.saveCookies,
+      ...(connectOpts?.wakeVm !== undefined ? { wakeVm: connectOpts.wakeVm } : {}),
     });
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await nextClient.connect();
-      if (closed) {
-        nextClient.close();
-        throw new Error('后台任务已取消');
-      }
-      await nextClient.subscribe();
-      if (closed) {
-        nextClient.close();
-        throw new Error('后台任务已取消');
+      const connectAndSub = (async () => {
+        await nextClient.connect();
+        if (closed) {
+          nextClient.close();
+          throw new Error('后台任务已取消');
+        }
+        await nextClient.subscribe();
+        if (closed) {
+          nextClient.close();
+          throw new Error('后台任务已取消');
+        }
+      })();
+      if (connectOpts?.timeoutMs && Number.isFinite(connectOpts.timeoutMs)) {
+        await Promise.race([
+          connectAndSub,
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              nextClient.close();
+              reject(new MuseProtocolError('纯协议重连建连超时'));
+            }, connectOpts.timeoutMs);
+          }),
+        ]);
+      } else {
+        await connectAndSub;
       }
     } catch (err) {
       nextClient.close();
       throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
     client = nextClient;
     return nextClient;
@@ -633,6 +674,11 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
     nextReadReconnectAt = 0;
     lastDisconnectErr = null;
     reconnectedSinceLastIngest = false;
+    resumedMode = false;
+    resumedAt = 0;
+    downloadPath = '';
+    downloadOffset = 0;
+    downloadChunks = [];
     settledSample = null;
   };
 
@@ -784,6 +830,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         typeof ctx?.device_id === 'string' && ctx.device_id.length > 0 ? ctx.device_id : null;
       if (deviceId === nodeId) {
         sawTurnStarted = true;
+        resumedMode = false;
       }
       const isApprovalEvent = APPROVAL_EVENT_RE.test(name);
       // 历史回放可能在 /chat/stream 后异步到达；在收到本轮 nodeId 首个事件前，
@@ -991,13 +1038,11 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
                 ? 'rate'
                 : failureKind === 'region'
                   ? 'region'
-                  : isMuseServiceBusyText(errText)
+                  : isMuseServiceBusyText(errText) || TRANSIENT_SERVER_ERROR_RE.test(errText)
                     ? 'service_busy'
                     : 'failed';
-          if (failureKind === 'quota' || failureKind === 'region' || terminalFailure === 'service_busy') {
-            terminalErrorText = errText.trim().slice(0, 480);
-            if (failureKind === 'quota') terminalRetryAt = parseQuotaRetryAtFromText(errText);
-          }
+          terminalErrorText = errText.trim().slice(0, 480) || undefined;
+          if (failureKind === 'quota') terminalRetryAt = parseQuotaRetryAtFromText(errText);
           continue;
         }
         done = true;
@@ -1056,7 +1101,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           if (await verifySubmittedTurnByNodeId(activeClient, nodeId)) {
             submitted = true;
             submittedAt = Date.now();
-            return { state: 'sent' };
+            return { state: 'sent', remoteId: nodeId };
           }
           return { state: 'uncertain' };
         }
@@ -1064,7 +1109,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       }
       submitted = true;
       submittedAt = Date.now();
-      return { state: 'sent' };
+      return { state: 'sent', remoteId: nodeId };
     } catch (err) {
       // Noise 分片尚未完整写出前就断线，服务端重组器绝不可能收到完整请求，可安全换号重排
       if (err instanceof MuseProtocolError && err.framesSentComplete === false) {
@@ -1073,7 +1118,7 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       if (await verifySubmittedTurnByNodeId(activeClient, nodeId)) {
         submitted = true;
         submittedAt = Date.now();
-        return { state: 'sent' };
+        return { state: 'sent', remoteId: nodeId };
       }
       return { state: 'uncertain' };
     }
@@ -1162,6 +1207,43 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       return sendChatItems(activeClient, items);
     },
 
+    async resume(savedNodeId: string) {
+      const cleanId = savedNodeId.trim();
+      if (!cleanId) throw new Error('缺少原任务会话标识，无法续追');
+      nodeId = cleanId;
+      submitted = true;
+      submittedAt = Date.now();
+      resumedMode = true;
+      resumedAt = Date.now();
+      sawTurnStarted = false;
+      seenSeq.clear();
+      baselinePaths.clear();
+      baselineApprovalIds.clear();
+      textParts.length = 0;
+      candidates.length = 0;
+      extractedOptions.length = 0;
+      bufferedEvents.length = 0;
+      pendingApproval = null;
+      externalApproval = null;
+      pendingSentinelApprovals = [];
+      terminalFailure = null;
+      terminalRetryAt = undefined;
+      terminalErrorText = undefined;
+      selectedResourcePath = null;
+      settledSample = null;
+      done = false;
+      doneAt = 0;
+      progress = 30;
+      try {
+        await ensureClient({ wakeVm: false, timeoutMs: readReconnectConnectTimeoutMs });
+        sentinelDirty = true;
+        ingestEvents();
+      } catch (err) {
+        if (err instanceof MuseProtocolAuthError) throw err;
+        lastDisconnectErr = err instanceof Error ? err : new Error(String(err));
+      }
+    },
+
     async replyOption(optionText: string) {
       if (fallbackWorker?.replyOption) return fallbackWorker.replyOption(optionText);
       const clean = optionText.trim();
@@ -1195,8 +1277,18 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       }
 
       if (terminalFailure) {
+        const rawErrDisplay = textParts.join('').trim() || terminalErrorText || '';
+        const errSample = rawErrDisplay
+          ? {
+              text: sanitizeProtocolSampleText(rawErrDisplay),
+              options: [...extractedOptions],
+              expires: [],
+              streaming: false,
+              media: [],
+            }
+          : null;
         return {
-          sample: null,
+          sample: errSample,
           failure: terminalFailure,
           ...(terminalRetryAt ? { retryAt: terminalRetryAt } : {}),
           ...(terminalErrorText ? { errorText: terminalErrorText } : {}),
@@ -1355,7 +1447,8 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           client = null;
         }
         try {
-          await ensureClient();
+          // 断线重连跳过冗余 VM 唤醒轮询并严格限时 40s，避免被外层 90s 操作超时硬暂停
+          await ensureClient({ wakeVm: false, timeoutMs: readReconnectConnectTimeoutMs });
           readReconnectAttempts = 0;
           nextReadReconnectAt = 0;
           lastDisconnectErr = null;
@@ -1366,8 +1459,17 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
           await new Promise((r) => setTimeout(r, Math.min(300, readReconnectDelayMs)));
           ingestEvents();
           if (terminalFailure) {
+            const rawErrDisplay = textParts.join('').trim() || terminalErrorText || '';
             return {
-              sample: null,
+              sample: rawErrDisplay
+                ? {
+                    text: sanitizeProtocolSampleText(rawErrDisplay),
+                    options: [...extractedOptions],
+                    expires: [],
+                    streaming: false,
+                    media: [],
+                  }
+                : null,
               failure: terminalFailure,
               ...(terminalRetryAt ? { retryAt: terminalRetryAt } : {}),
               ...(terminalErrorText ? { errorText: terminalErrorText } : {}),
@@ -1411,6 +1513,21 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
         }
       }
 
+      // 重启续追模式下若长时间未在回放事件流中匹配到原 nodeId 且无活跃任务/审批，安全退出让用户核对，绝不空转或重发
+      if (
+        resumedMode &&
+        !sawTurnStarted &&
+        !rootTaskActive &&
+        !subagentActive &&
+        candidates.length === 0 &&
+        !pendingApproval &&
+        client &&
+        !client.isClosed() &&
+        Date.now() - resumedAt >= resumeVerifyTimeoutMs
+      ) {
+        throw new Error('重启后未在会话回放中找到原任务，请核对原对话，勿重复提交');
+      }
+
       return { sample: { userTurn: true }, progress };
     },
 
@@ -1419,9 +1536,59 @@ export function createNativeProtocolWorker(opts: NativeProtocolWorkerOptions): P
       if (!selectedResourcePath) {
         throw new Error('尚未获取到可下载的沙箱成品路径');
       }
-      // 成片已出但 WS 瞬断时自动重连取回沙箱成片，避免 3 次重试打在已关闭连接上浪费成片
-      const activeClient = client && !client.isClosed() ? client : await ensureClient();
-      return activeClient.downloadBytes(selectedResourcePath, 128 * 1024 * 1024);
+      if (downloadPath !== selectedResourcePath) {
+        downloadPath = selectedResourcePath;
+        downloadOffset = 0;
+        downloadChunks = [];
+      }
+      let lastErr: unknown;
+      for (let attempt = 1; attempt <= MAX_DOWNLOAD_CHUNK_RETRIES; attempt++) {
+        if (closed) throw new Error('后台任务已取消');
+        try {
+          const activeClient =
+            client && !client.isClosed()
+              ? client
+              : await ensureClient({ wakeVm: false, timeoutMs: readReconnectConnectTimeoutMs });
+          let streamedViaChunks = false;
+          const directBytes = await activeClient.downloadBytes(
+            selectedResourcePath,
+            128 * 1024 * 1024,
+            downloadOffset,
+            (chunk, nextOffset) => {
+              streamedViaChunks = true;
+              downloadChunks.push(chunk);
+              downloadOffset = nextOffset;
+            },
+          );
+          if (streamedViaChunks || downloadChunks.length > 0) {
+            const full =
+              !streamedViaChunks && directBytes.length > 0
+                ? new Uint8Array(Buffer.concat([...downloadChunks, Buffer.from(directBytes)]))
+                : new Uint8Array(Buffer.concat(downloadChunks));
+            downloadChunks = [];
+            downloadOffset = 0;
+            return full;
+          }
+          return directBytes;
+        } catch (err) {
+          lastErr = err;
+          if (
+            err instanceof MuseProtocolAuthError ||
+            (err instanceof Error && err.message.includes('成品大小超过'))
+          ) {
+            throw err;
+          }
+          // 中途分片失败时关闭断连隧道并在下轮循环直接从 downloadOffset 续传，保留已下载字节
+          if (client) {
+            client.close();
+            client = null;
+          }
+          if (attempt < MAX_DOWNLOAD_CHUNK_RETRIES) {
+            await new Promise((r) => setTimeout(r, Math.min(4_000, readReconnectDelayMs * attempt)));
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error('下载成品中断');
     },
 
     async decideApproval(decision: 'allow_once' | 'deny', approvalId?: string) {

@@ -62,7 +62,7 @@ function submissionStatus(task: ProjectTask) {
   }
   if (task.pool && submission) {
     if (submission.state === 'submitting') return '正在提交给 ' + accountOf(task);
-    if (submission.state === 'sent') return accountOf(task) + (submission.remoteId ? ' · 任务 ' + submission.remoteId : ' · 正在跟踪回复') +
+    if (submission.state === 'sent') return accountOf(task) + (task.pool === 'api' && submission.remoteId ? ' · 任务 ' + submission.remoteId : ' · 正在跟踪回复') +
       (submission.progress !== undefined ? ' · ' + submission.progress + '%' : '');
     if (submission.state === 'queued') return task.sync ? task.sync.label + ' · ' + task.sync.status :
       submission.waiting || (task.pool === 'api' ? '等待生成服务接单' : '等待后台账号接单');

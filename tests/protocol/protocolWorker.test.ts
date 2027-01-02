@@ -27,6 +27,7 @@ import {
 } from '../../src/main/protocol/protocolWorker';
 import { parseAgentDecisionJson } from '../../src/main/collaboration/agents';
 import { detectMediaFromMagicBytes } from '../../src/main/downloads/pageMediaScanner';
+import { asJpeg } from '../../src/main/collaboration/png';
 import { confirmedServiceBusyFailure, nextDialogue } from '../../src/main/collaboration/dialogue';
 import { describeTask } from '../../src/shared/taskProgress';
 
@@ -86,7 +87,12 @@ class FakeProtocolClient implements ProtocolClientLike {
     this.uploadedFiles.push({ filename, mime, size: data.length });
     return { type: 'file_ref' as const, mime_type: mime, path: `workspace/user/files/${filename}`, filename };
   }
-  async downloadBytes(_resourcePath: string): Promise<Uint8Array> {
+  async downloadBytes(
+    _resourcePath: string,
+    _maxBytes?: number,
+    _startOffset?: number,
+    _onChunk?: (chunk: Buffer, nextOffset: number) => void,
+  ): Promise<Uint8Array> {
     return this.downloadData;
   }
   isClosed(): boolean {
@@ -2332,7 +2338,7 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
         },
       });
       await wRecover.inspect();
-      expect(await wRecover.submit(null, [])).toEqual({ state: 'sent' });
+      expect(await wRecover.submit(null, [])).toMatchObject({ state: 'sent' });
       const recRep = await wRecover.read();
       expect(recRep.progress).toBe(100);
       expect(recRep.sample && 'media' in recRep.sample ? recRep.sample.media : []).toEqual([
@@ -2436,7 +2442,7 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
         },
       });
       await wRc.inspect();
-      expect(await wRc.submit(null, [])).toEqual({ state: 'sent' });
+      expect(await wRc.submit(null, [])).toMatchObject({ state: 'sent' });
       const rcNid = String(rc1.streamPayloads[0]?.node_id ?? '');
       rc1.events.push(
         { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: rcNid }, text: '已按规格开始生成 EP03_S43_macro_v2' } },
@@ -2526,7 +2532,7 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
       ]);
 
       // 8c) v0.1.10: Direct pure-protocol replyOption() sends follow-up option text on same session and delivers new video
-      expect(await wBusy.replyOption?.('好，重新生成 EP03_S43_macro_v2')).toEqual({ state: 'sent' });
+      expect(await wBusy.replyOption?.('好，重新生成 EP03_S43_macro_v2')).toMatchObject({ state: 'sent' });
       expect(busyClient.streamPayloads).toHaveLength(2);
       const followNid = String(busyClient.streamPayloads[1]?.node_id ?? '');
       expect(followNid).not.toBe(bNid);
@@ -2812,5 +2818,468 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
     expect(formatTaskShortTime(prevDayIso, refNow)).toBe('01/01 18:24');
     expect(formatTaskShortTime(prevYearIso, refNow)).toBe('2026/12/30 09:05');
     expect(formatTaskFullTime(sameDayIso)).toBe('2027/01/02 10:02:49');
+  });
+
+  it('v0.1.11 hardening: colloquial busy, chunk download resume, reconnect timeout guard, JPEG transcode, replyOption rebuild refs, restart-recovery by remoteId, and upstream status errors', async () => {
+    // 1) Colloquial V2_S43_macro.v3 busy text & negative negation test
+    const colloquialBusy = '这次没做出来，视频模型那边说现在太忙了，让过几分钟再试。';
+    expect(isMuseServiceBusyText(colloquialBusy)).toBe(true);
+    expect(hasMuseNonDeliveryFailureCue(colloquialBusy)).toBe(true);
+    expect(isPreGenerationStatusText(colloquialBusy)).toBe(false);
+
+    const regionNegation = '视频生成工具返回了明确的地区限制（当前地区暂不支持视频生成），这不是临时故障，重试也不会恢复。';
+    expect(isMuseServiceBusyText(regionNegation)).toBe(false);
+
+    // 2) Chunk-level download resume across disconnect (zero duplicate bytes)
+    const fullVideo = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32deadbeef', 'hex');
+    const splitAt = 12;
+    const downloadOffsets: number[] = [];
+    const dlClients: FakeProtocolClient[] = [];
+    const dlWorker2 = createNativeProtocolWorker({
+      task: makeTask({ output: 'resume_chunk2.mp4' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      readReconnectDelayMs: 5,
+      clientFactory: () => {
+        const fc = new FakeProtocolClient();
+        const idx = dlClients.length;
+        dlClients.push(fc);
+        fc.downloadBytes = async (_path, _max, startOffset = 0, onChunk) => {
+          downloadOffsets.push(startOffset);
+          if (idx === 0) {
+            const c1 = fullVideo.subarray(0, splitAt);
+            onChunk?.(c1, splitAt);
+            throw new MuseProtocolError('chunk 2 dropped');
+          }
+          const c2 = fullVideo.subarray(startOffset);
+          if (c2.length > 0) onChunk?.(c2, startOffset + c2.length);
+          return new Uint8Array(0);
+        };
+        return fc;
+      },
+    });
+    await dlWorker2.inspect();
+    const dlSub2 = await dlWorker2.submit(null, []);
+    expect(dlSub2.state).toBe('sent');
+    expect(dlSub2.remoteId?.length).toBeGreaterThan(8);
+    dlClients[0]!.events.push(
+      {
+        seq: 1,
+        event: 'delta.presentation',
+        payload: {
+          chat_context: { device_id: dlSub2.remoteId },
+          resources: [{ path: 'sandbox://workspace/out/resume_chunk2.mp4', mime: 'video/mp4' }],
+        },
+      },
+      { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: dlSub2.remoteId }, status: 'completed' } },
+    );
+    const dlRep = await dlWorker2.read();
+    expect(dlRep.progress).toBe(100);
+    const collected = await dlWorker2.collect(dlRep.sample);
+    expect(downloadOffsets).toEqual([0, splitAt]);
+    expect(Buffer.from(collected!).equals(fullVideo)).toBe(true);
+    dlWorker2.close();
+
+    // 3) read() reconnect timeout guard (40s cap tested at 30ms) + wakeVm: false passed on reconnect
+    const wakeVmLog: Array<boolean | undefined> = [];
+    let toAttempt = 0;
+    const toFirst = new FakeProtocolClient();
+    const toThird = new FakeProtocolClient();
+    const toWorker = createNativeProtocolWorker({
+      task: makeTask({ output: 'timeout_guard.mp4' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      readReconnectDelayMs: 5,
+      readReconnectConnectTimeoutMs: 30,
+      maxReadReconnects: 4,
+      clientFactory: (factoryOpts) => {
+        wakeVmLog.push(factoryOpts.wakeVm);
+        toAttempt += 1;
+        if (toAttempt === 1) return toFirst;
+        if (toAttempt === 2) {
+          const hanging = new FakeProtocolClient();
+          hanging.connect = () => new Promise<void>(() => {});
+          return hanging;
+        }
+        return toThird;
+      },
+    });
+    await toWorker.inspect();
+    const toSub = await toWorker.submit(null, []);
+    const toNid = toSub.remoteId!;
+    toFirst.closed = true;
+    // First reconnect attempt hangs -> bounded by 30ms timeout -> returns userTurn + schedules backoff
+    const rTimeout = await toWorker.read();
+    expect(rTimeout.sample).toEqual({ userTurn: true });
+    expect(wakeVmLog).toEqual([undefined, false]);
+    await new Promise((r) => setTimeout(r, 20));
+    toThird.events.push(
+      {
+        seq: 9,
+        event: 'delta.presentation',
+        payload: {
+          chat_context: { device_id: toNid },
+          resources: [{ path: 'sandbox://workspace/out/timeout_guard.mp4', mime: 'video/mp4' }],
+        },
+      },
+      { seq: 10, event: 'delta.message_done', payload: { chat_context: { device_id: toNid }, status: 'completed' } },
+    );
+    const rRecovered = await toWorker.read();
+    expect(rRecovered.progress).toBe(100);
+    expect(wakeVmLog).toEqual([undefined, false, false]);
+    toWorker.close();
+
+    // 4) Upstream status !== 'completed': transient 502 -> service_busy; non-transient -> failed + preserves error text
+    const errFake1 = new FakeProtocolClient();
+    const errWorker1 = createNativeProtocolWorker({
+      task: makeTask({ output: 'err502.mp4' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      clientFactory: () => errFake1,
+    });
+    await errWorker1.inspect();
+    const errSub1 = await errWorker1.submit(null, []);
+    errFake1.events.push({
+      seq: 1,
+      event: 'delta.message_done',
+      payload: { chat_context: { device_id: errSub1.remoteId }, status: 'failed', error: '502 Bad Gateway upstream timeout' },
+    });
+    const errRep1 = await errWorker1.read();
+    expect(errRep1.failure).toBe('service_busy');
+    expect(errRep1.sample && 'text' in errRep1.sample ? errRep1.sample.text : '').toContain('502 Bad Gateway');
+    errWorker1.close();
+
+    const errFake2 = new FakeProtocolClient();
+    const errWorker2 = createNativeProtocolWorker({
+      task: makeTask({ output: 'errCustom.mp4' }),
+      loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+      saveCookies: async () => {},
+      resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+      userAgent: 'TestUA',
+      acceptLanguage: 'zh-CN',
+      clientFactory: () => errFake2,
+    });
+    await errWorker2.inspect();
+    const errSub2 = await errWorker2.submit(null, []);
+    errFake2.events.push({
+      seq: 1,
+      event: 'delta.message_done',
+      payload: { chat_context: { device_id: errSub2.remoteId }, status: 'failed', error: 'Prompt rejected by safety policy' },
+    });
+    const errRep2 = await errWorker2.read();
+    expect(errRep2.failure).toBe('failed');
+    expect(errRep2.sample && 'text' in errRep2.sample ? errRep2.sample.text : '').toContain('Prompt rejected by safety policy');
+    errWorker2.close();
+
+    // 5) asJpeg converts PNG bytes into valid JPEG on macOS
+    const tinyPng = Buffer.from(
+      '89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8dfe00000044101c00cd1ed910000000049454e44ae426082',
+      'hex',
+    );
+    const convertedJpg = await asJpeg(tinyPng);
+    expect(detectMediaFromMagicBytes(convertedJpg)?.ext).toBe('.jpg');
+
+    // 6) ProjectDesk E2E:
+    //    (a) .jpg output accepts PNG bytes from Muse via asJpeg transcode
+    //    (b) replyOption() populates job.references so subsequent service_busy -> rebuild succeeds without '参考文件已变更'
+    //    (c) App restart recovery for pool: 'accounts' via persisted remoteId (read-only resume, zero re-submit, ignores old history!)
+    const e2eTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'muse-v11-e2e-'));
+    try {
+      const dbPath = path.join(e2eTmp, 'app.db');
+      const projDir = path.join(e2eTmp, 'proj');
+      await fs.mkdir(projDir, { recursive: true });
+      await fs.writeFile(path.join(projDir, 'ref.png'), tinyPng);
+
+      const names: Record<string, string> = { 'acc-1': 'Muse-01', 'acc-2': 'Muse-02' };
+      const allClients: Array<{ accId: string; client: FakeProtocolClient }> = [];
+      let totalStreamSubmits = 0;
+
+      const makeHost = (opts?: { zeroQuota?: boolean }) => ({
+        name: (id: string) => names[id],
+        quotaOf: opts?.zeroQuota
+          ? (id: string) => ({
+              accountId: id,
+              success: true,
+              stale: false,
+              fetchedAt: Date.now(),
+              subscription: {
+                tier: { tierId: 'free', name: 'Muse Free', tierCode: 'FREE', isPaid: false, rank: 0 },
+                usage: {
+                  state: 'METERED' as const,
+                  percentUsed: 100,
+                  resetsAt: Math.floor((Date.now() + 86_400_000) / 1000),
+                  quotaStatus: 'EXHAUSTED' as const,
+                },
+                statusSubtitle: null,
+                usageRowLabel: null,
+                usageRowValueLabel: null,
+                usageRowFooter: null,
+                billingSubtitle: null,
+                topupBalance: null,
+                topupTotal: null,
+                topupRowLabel: null,
+                topupRowValueLabel: null,
+                topupEligible: null,
+                entryPointCtaLabel: null,
+              },
+            })
+          : undefined,
+        open: async (id: string, task: ProjectTask) =>
+          createNativeProtocolWorker({
+            task,
+            loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+            saveCookies: async () => {},
+            resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+            userAgent: 'TestUA',
+            acceptLanguage: 'zh-CN',
+            readReconnectDelayMs: 5,
+            clientFactory: () => {
+              const fc = new FakeProtocolClient();
+              fc.downloadData = task.output.endsWith('.jpg') ? new Uint8Array(tinyPng) : new Uint8Array(fullVideo);
+              const origReq = fc.request.bind(fc);
+              fc.request = async (method, reqPath, body) => {
+                if (reqPath === '/chat/stream') totalStreamSubmits += 1;
+                return origReq(method, reqPath, body);
+              };
+              allClients.push({ accId: id, client: fc });
+              return fc;
+            },
+          }),
+      });
+
+      const db1 = openAppDatabase(dbPath);
+      let desk1 = new ProjectDesk(db1, undefined, makeHost());
+      await desk1.connect(projDir, {
+        name: 'V11E2E',
+        groupsDir: '',
+        tasksDir: 'tasks',
+        resultsDir: 'results',
+        downloadsDir: 'downloads',
+      });
+      await desk1.setPool(projDir, { members: ['acc-1', 'acc-2'], parallel: 2 });
+
+      // (a) .jpg output receives PNG bytes -> transcoded cleanly to downloads/shot.jpg
+      await fs.writeFile(
+        path.join(projDir, 'tasks', 'J01.v1.json'),
+        JSON.stringify({
+          schema: 'muse-task-1',
+          id: 'J01',
+          version: 1,
+          agent: 'Antigravity',
+          title: 'JPG转码测试',
+          prompt: '画一张夕阳海报',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'shot.jpg',
+          references: [],
+        }),
+      );
+      let pushedJpg = false;
+      for (let i = 0; i < 16; i++) {
+        await desk1.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 25));
+        const entry = allClients.find((c) => c.client.streamPayloads.length > 0);
+        if (entry && !pushedJpg) {
+          pushedJpg = true;
+          const nid = String(entry.client.streamPayloads[0]!.node_id);
+          entry.client.events.push(
+            {
+              seq: 1,
+              event: 'delta.presentation',
+              payload: {
+                chat_context: { device_id: nid },
+                resources: [{ path: 'sandbox://workspace/out/shot.png', mime: 'image/png' }],
+              },
+            },
+            { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, status: 'completed' } },
+          );
+        }
+        const rec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'J01.v1.json'), 'utf8').catch(() => '{}'));
+        if (rec.status === 'delivered') break;
+      }
+      const jpgRec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'J01.v1.json'), 'utf8'));
+      expect(jpgRec.status).toBe('delivered');
+      const savedJpgBytes = await fs.readFile(path.join(projDir, 'downloads', 'shot.jpg'));
+      expect(detectMediaFromMagicBytes(savedJpgBytes)?.ext).toBe('.jpg');
+
+      // (c) Restart recovery for pool: 'accounts' via persisted remoteId
+      allClients.length = 0;
+      totalStreamSubmits = 0;
+      await fs.writeFile(
+        path.join(projDir, 'tasks', 'R01.v1.json'),
+        JSON.stringify({
+          schema: 'muse-task-1',
+          id: 'R01',
+          version: 1,
+          agent: 'Antigravity',
+          title: '重启续追测试',
+          prompt: '生成重启续追视频',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'R01_v1.mp4',
+          references: ['ref.png'],
+        }),
+      );
+      let savedRemoteId = '';
+      for (let i = 0; i < 12; i++) {
+        await desk1.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 25));
+        const rec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'R01.v1.json'), 'utf8').catch(() => '{}'));
+        if (rec.submission?.state === 'sent' && rec.submission?.remoteId) {
+          savedRemoteId = rec.submission.remoteId;
+          break;
+        }
+      }
+      expect(savedRemoteId.length).toBeGreaterThan(8);
+      expect(totalStreamSubmits).toBe(1);
+
+      // Simulate app restart/upgrade while R01 is still rendering AND account weekly quota dropped to 0%!
+      desk1.dispose();
+      db1.close();
+
+      allClients.length = 0;
+      const db2 = openAppDatabase(dbPath);
+      const desk2 = new ProjectDesk(db2, undefined, makeHost({ zeroQuota: true }));
+      let pushedReplay = false;
+      for (let i = 0; i < 20; i++) {
+        await desk2.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 25));
+        const resumedEntry = allClients.at(-1);
+        if (resumedEntry && !pushedReplay) {
+          pushedReplay = true;
+          // Push an OLD turn's video first (must be ignored!), then our savedRemoteId's completed video!
+          resumedEntry.client.events.push(
+            {
+              seq: 100,
+              event: 'delta.presentation',
+              payload: {
+                chat_context: { device_id: 'older-turn-id' },
+                resources: [{ path: 'sandbox://workspace/out/old_video.mp4', mime: 'video/mp4' }],
+              },
+            },
+            {
+              seq: 101,
+              event: 'delta.presentation',
+              payload: {
+                chat_context: { device_id: savedRemoteId },
+                resources: [{ path: 'sandbox://workspace/out/R01_v1.mp4', mime: 'video/mp4' }],
+              },
+            },
+            { seq: 102, event: 'delta.message_done', payload: { chat_context: { device_id: savedRemoteId }, status: 'completed' } },
+          );
+        }
+        const rec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'R01.v1.json'), 'utf8').catch(() => '{}'));
+        if (rec.status === 'delivered') break;
+      }
+      const resumedRec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'R01.v1.json'), 'utf8'));
+      expect(totalStreamSubmits).toBe(1); // STRICTLY ZERO RE-SUBMISSION!
+      expect(resumedRec.status).toBe('delivered');
+      expect(resumedRec.file).toBe('downloads/R01_v1.mp4');
+
+      // (b) replyOption() populates job.references -> subsequent colloquial service_busy -> rebuild -> v2 succeeds!
+      allClients.length = 0;
+      await fs.writeFile(
+        path.join(projDir, 'tasks', 'O01.v1.json'),
+        JSON.stringify({
+          schema: 'muse-task-1',
+          id: 'O01',
+          version: 1,
+          agent: 'Antigravity',
+          title: '选项重派校验测试',
+          prompt: '生成选项测试视频',
+          pool: 'accounts',
+          context: 'portable',
+          dispatch: 'send',
+          output: 'O01_v1.mp4',
+          references: ['ref.png'],
+        }),
+      );
+      desk2.dispose();
+      db2.close();
+
+      // Fresh desk (normal quota) to test replyOption after restart (when existingJob is empty!)
+      const db3 = openAppDatabase(dbPath);
+      const desk3 = new ProjectDesk(db3, undefined, makeHost());
+      let oKey = '';
+      let pushedOpt = false;
+      for (let i = 0; i < 16; i++) {
+        const st = await desk3.scan(async () => null, async () => 'sent');
+        oKey = st.projects[0]?.tasks.find((t) => t.id === 'O01')?.key ?? oKey;
+        await new Promise((r) => setTimeout(r, 25));
+        const entry = allClients.at(-1);
+        if (entry && entry.client.streamPayloads.length > 0 && !pushedOpt) {
+          pushedOpt = true;
+          const nid = String(entry.client.streamPayloads[0]!.node_id);
+          entry.client.events.push(
+            { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: nid }, text: '要先做首帧还是直接生成视频？' } },
+            { seq: 2, event: 'delta.presentation', payload: { chat_context: { device_id: nid }, data: { options: [{ label: '直接生成视频' }] } } },
+            { seq: 3, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, status: 'completed' } },
+            { seq: 4, event: 'agent.status', payload: { activity_code: 'idle', count: 0 } },
+          );
+        }
+        const rec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'O01.v1.json'), 'utf8').catch(() => '{}'));
+        if (rec.muse?.state === 'awaiting_decision') break;
+      }
+      // Restart desk3 so activeJobs does NOT have O01 before replyOption!
+      desk3.dispose();
+      db3.close();
+
+      const db4 = openAppDatabase(dbPath);
+      const desk4 = new ProjectDesk(db4, undefined, makeHost());
+      await desk4.scan(async () => null, async () => 'sent');
+      allClients.length = 0;
+      await desk4.replyOption(projDir, oKey, '直接生成视频');
+      const optClient = allClients.at(-1)!.client;
+      const optNid = String(optClient.streamPayloads.at(-1)!.node_id);
+      // Now Muse replies with colloquial busy text (no options) -> triggers rebuild!
+      optClient.events.push(
+        { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: optNid }, text: colloquialBusy } },
+        { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: optNid }, status: 'completed' } },
+        { seq: 3, event: 'agent.status', payload: { activity_code: 'idle', count: 0 } },
+      );
+      let rebuildTicket = '';
+      for (let i = 0; i < 16; i++) {
+        await desk4.scan(async () => null, async () => 'sent');
+        await new Promise((r) => setTimeout(r, 25));
+        const rec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'O01.v1.json'), 'utf8').catch(() => '{}'));
+        if (rec.workflow?.phase === 'rebuild') {
+          rebuildTicket = rec.workflow.ticket;
+          break;
+        }
+      }
+      expect(rebuildTicket.length).toBeGreaterThan(4);
+      // Write rebuild answer -> must succeed and create O01.v2 (NOT fail with '参考文件已变更')!
+      await fs.writeFile(
+        path.join(projDir, 'results', `O01.v1.${rebuildTicket}.answer.json`),
+        JSON.stringify({
+          ticket: rebuildTicket,
+          action: 'rebuild',
+          standalone: true,
+          reason: '原号视频服务繁忙，换备用号续跑',
+          prompt: '备用号重建：生成选项测试视频',
+          references: ['ref.png'],
+        }),
+      );
+      await desk4.scan(async () => null, async () => 'sent');
+      const movedRec = JSON.parse(await fs.readFile(path.join(projDir, 'results', 'O01.v1.json'), 'utf8'));
+      expect(movedRec.workflow?.phase).toBe('moved');
+      expect(movedRec.workflow?.next).toBe(2);
+
+      desk4.dispose();
+      db4.close();
+    } finally {
+      await fs.rm(e2eTmp, { recursive: true, force: true });
+    }
   });
 });

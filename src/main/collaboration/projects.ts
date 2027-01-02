@@ -11,7 +11,7 @@ import {
 } from '../../shared/collaboration';
 import { summarizeTasks } from '../../shared/taskProgress';
 import { parseQuotaRetryAtFromText } from '../../shared/museQuota';
-import { asPng } from './png';
+import { asJpeg, asPng } from './png';
 import { ProductionPool, type PoolHost, type Lease } from './pool';
 import { AgentBridge, runLocalAgent, validateAgents, type AgentRunner } from './agents';
 import { CliWorkerManager, validateCliWorkersSettings, type ActiveCliRun } from './cliWorkers';
@@ -110,7 +110,7 @@ async function readReceipt(dir: string, name: string, input: TaskInput): Promise
         (value.submission.quotaResetAt !== undefined && (typeof value.submission.quotaResetAt !== 'number' || !Number.isFinite(value.submission.quotaResetAt))) ||
         (value.submission.pausedAt !== undefined && typeof value.submission.pausedAt !== 'string') ||
         (value.submission.checkpoint !== undefined && typeof value.submission.checkpoint !== 'string') ||
-        (value.submission.remoteId !== undefined && (input.pool !== 'api' || typeof value.submission.remoteId !== 'string' ||
+        (value.submission.remoteId !== undefined && ((input.pool !== 'api' && input.pool !== 'accounts') || typeof value.submission.remoteId !== 'string' ||
           !/^[a-zA-Z0-9_-]{1,160}$/.test(value.submission.remoteId))) ||
         (value.submission.progress !== undefined && (!Number.isInteger(value.submission.progress) ||
           value.submission.progress < 0 || value.submission.progress > 100)) ||
@@ -307,7 +307,7 @@ export class ProjectDesk {
     const lease = canReuseLease
       ? existingLease!
       : this.pool.attach(view, task, accountId, accountName, worker);
-    lease.result = { state: 'sent' };
+    lease.result = { state: 'sent', ...(res.remoteId ? { remoteId: res.remoteId } : {}) };
     lease.failures = 0;
     lease.downloads = 0;
     lease.sample = undefined;
@@ -321,10 +321,19 @@ export class ProjectDesk {
     allowed.add(accountId);
     const job: Job = existingJob ?? { allowed };
     job.allowed = allowed;
+    job.references ??= await referenceStamp(root, join(project.config.groupsDir, task.group), task.references, true);
     job.lease = lease;
     live.set(key, job);
+    if (res.remoteId) {
+      this.pool.remember(view, task, accountId, res.remoteId, job.references, allowed);
+    }
 
-    const nextSub = { ...task.submission, state: 'sent' as const, progress: 20 };
+    const nextSub = {
+      ...task.submission,
+      state: 'sent' as const,
+      progress: 20,
+      ...(res.remoteId ? { remoteId: res.remoteId } : {}),
+    };
     delete nextSub.reason;
     delete nextSub.waiting;
     await this.writeReceipt(view, task, {
@@ -948,7 +957,8 @@ export class ProjectDesk {
             root: view.root,
           });
         }
-        if (task.pool==='api' && !item.workflow && item.submission?.state==='sent' && !item.submission.reason &&
+        if ((task.pool==='api' || (task.pool==='accounts' && Boolean(item.submission?.remoteId))) &&
+            !item.workflow && item.submission?.state==='sent' && !item.submission.reason &&
             !this.activeJobs.get(view.root)?.has(taskKey)) {
           const resume=this.pool.restore(view,item);
           if (resume) {
@@ -995,7 +1005,9 @@ export class ProjectDesk {
             job.lease=lease;
             if (sub.waiting) await this.writeReceipt(project,task,{submission:{...sub,waiting:undefined}});
           } else {
-            const ready=this.pool.available(project,task,job.allowed).some(m=>!excluded.has(m.id) && (!job.resume || job.resume===m.id));
+            const ready = job.resume
+              ? this.pool.candidates(project,task).some(m=>m.id===job.resume && job.allowed!.has(m.id) && !excluded.has(m.id))
+              : this.pool.available(project,task,job.allowed).some(m=>!excluded.has(m.id));
             const waiting=ready?'等待空闲名额':task.pool==='api'?'暂无可用服务，等待自动复查':'暂无可用账号，等待自动复查';
             if (sub.waiting!==waiting) await this.writeReceipt(project,task,{submission:{...sub,waiting}});
           }
@@ -1021,6 +1033,7 @@ export class ProjectDesk {
         }
         if (job.lease) this.pool.release(job.lease);
         delete job.lease;
+        this.pool.forget(project, task);
         const previous=task.submission!;
         const state=previous.state==='queued'?'held':previous.state==='submitting'?'uncertain':previous.state;
         await this.writeReceipt(project,task,{
@@ -1604,6 +1617,13 @@ export class ProjectDesk {
       if (failure) {
         if (failure==='login') this.pool.update(l,'login');
         else if (failure==='rate') this.pool.update(l,'rate');
+        if (sample && 'text' in sample) {
+          const errMuse = nextDialogue(task.muse, sample, 'muse');
+          if (errMuse && json(errMuse) !== json(task.muse)) {
+            await this.writeReceipt(project, task, { muse: errMuse });
+            task.muse = errMuse;
+          }
+        }
         throw new Error(
           failure==='login'?'服务授权失效，无法查询原任务':
           failure==='rate'?'请求过于频繁，已暂缓该账号接单':'生成失败，请核对服务中的任务',
@@ -1645,6 +1665,7 @@ export class ProjectDesk {
             muse: next,
             submission: { ...task.submission!, reason },
           });
+          this.pool.forget(project, task);
           this.host?.onAttention?.({
             accountId: l.id,
             accountName: l.account,
@@ -1661,6 +1682,7 @@ export class ProjectDesk {
             muse: next,
             submission: { ...task.submission!, reason },
           });
+          this.pool.forget(project, task);
           if (prevMuseState !== 'awaiting_decision') {
             const optPreview = next.replies.at(-1)?.options.slice(0, 2).join(' / ') || '';
             this.host?.onAttention?.({
@@ -1708,6 +1730,7 @@ export class ProjectDesk {
         }
       }
     }
+    if (!l.worker) throw new Error('无法连接原账号，请核对原任务');
     this.pool.run(l,async()=>{l.report=await l.worker!.read();});
   }
 
@@ -1862,7 +1885,7 @@ export class ProjectDesk {
 
     if (!data?.length) throw new Error('无法确认成品或格式不符，请检查原对话');
     const original = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    const result = ext === '.png' ? await asPng(original) : original;
+    const result = ext === '.png' ? await asPng(original) : ext === '.jpg' ? await asJpeg(original) : original;
     const detectedExt = detectMediaFromMagicBytes(result)?.ext;
     const extMatches = detectedExt === ext || (ext === '.m4a' && detectedExt === '.mp4');
     if (!extMatches) {

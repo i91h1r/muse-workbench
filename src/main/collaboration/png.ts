@@ -57,3 +57,44 @@ export async function asPng(data: Buffer) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+function checkedJpeg(data: Buffer) {
+  const invalid = new Error('JPEG 成品损坏或不完整');
+  if (
+    data.length < 4 ||
+    data.length > cap ||
+    detectMediaFromMagicBytes(data)?.ext !== '.jpg' ||
+    data[data.length - 2] !== 0xff ||
+    data[data.length - 1] !== 0xd9
+  ) {
+    throw invalid;
+  }
+  return data;
+}
+
+/** 目标为 .jpg/.jpeg 而 Muse 返回 PNG/WebP 时，自动通过 macOS 原生 sips 无损尺寸转码为高质量 JPEG。 */
+export async function asJpeg(data: Buffer) {
+  const ext = detectMediaFromMagicBytes(data)?.ext;
+  if (ext === '.jpg') return checkedJpeg(data);
+  if (data.length > cap || (ext !== '.png' && ext !== '.webp')) {
+    throw new Error('无法确认 JPEG 成品的原图格式');
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'muse-jpg-'));
+  try {
+    const src = join(dir, 'input' + ext);
+    const out = join(dir, 'image.jpg');
+    await writeFile(src, data, { flag: 'wx', mode: 0o600 });
+    const options = { cwd: dir, timeout: 30000, maxBuffer: 65536, env: { PATH: '/usr/bin:/bin', LANG: 'C' } };
+    const { stdout } = await run('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', src], options);
+    const width = Number(stdout.match(/pixelWidth: (\d+)/)?.[1]);
+    const height = Number(stdout.match(/pixelHeight: (\d+)/)?.[1]);
+    if (!width || !height || width * height * 4 > cap) throw new Error();
+    await run('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '92', src, '--out', out], options);
+    if ((await stat(out)).size > cap) throw new Error();
+    return checkedJpeg(await readFile(out));
+  } catch {
+    throw new Error('原图无法完整转为 JPEG，请核对格式、尺寸和文件大小');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}

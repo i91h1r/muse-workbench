@@ -180,30 +180,30 @@ export function isMuseRegionRestrictedText(text: string): boolean {
 }
 
 /**
- * 识别 11 国语言的「上游生成服务当前繁忙 / 临时不可用 / 过载」提示（非周额度耗尽、非地区限制）。
+ * 识别 11 国语言的「上游生成服务/模型当前繁忙 / 太忙 / 临时不可用 / 过载」提示（非周额度耗尽、非地区限制）。
  */
 export function isMuseServiceBusyText(text: string): boolean {
   const s = text
     .normalize('NFKC')
     .replace(/\s+/g, ' ')
     .replace(
-      /(?:并?不|并非|並非|[没沒]有|不再)(?:繁忙|拥堵|擁堵|过载|過載|不可用)|(?:not|no\s+longer|isn['’]t)\s+(?:busy|overloaded|unavailable)/gi,
+      /(?:并?不|并非|並非|[没沒]有|不是|不再)(?:繁忙|拥堵|擁堵|过载|過載|不可用|太忙|很忙|[临臨][时時]故障)|(?:not|no\s+longer|isn['’]t)\s+(?:a\s+)?(?:busy|overloaded|unavailable|temporary\s+(?:issue|error|glitch|outage))/gi,
       '',
     );
   return (
-    /(?:视[频頻]|影片|图片|圖片|音频|音頻|配音)?生成服[务務](?:器)?(?:当前|目前|暂[时時]|暫時)?(?:繁忙|拥堵|擁堵|过载|過載|不可用|暂[时時]不可用|暫時不可用|异常|異常)|服[务務](?:器)?(?:当前|目前|暂[时時]|暫時)?(?:繁忙|拥堵|擁堵|过载|過載|不可用)|系统(?:当前|目前|暂[时時]|暫時)?(?:繁忙|拥堵|擁堵|过载|過載)|(?:后台|後台|后端|後端|上游|引擎)(?:当前|目前|暂[时時]|暫時)?(?:繁忙|拥堵|擁堵|过载|過載|不可用)|(?:video\s+|image\s+|audio\s+)?(?:generation\s+)?service\s+(?:is\s+)?(?:currently\s+|temporarily\s+)?(?:busy|overloaded|congested|unavailable|down)|(?:server|backend|system|model)\s+(?:is\s+)?(?:currently\s+|temporarily\s+)?(?:busy|overloaded|unavailable)|temporarily\s+(?:busy|unavailable|overloaded)|service\s+(?:currently\s+)?unavailable|high\s+(?:load|demand|traffic).{0,36}(?:try\s+again|could(?:n['’]t|\s+not)|failed|unable)|サービス(?:が|は)(?:現在)?(?:混み合|混雑|一時的に利用でき|利用でき|過負荷)|一時的に利用できません|서비스(?:가|는)\s*(?:현재)?\s*(?:혼잡|바쁘|과부하|일시적으로\s*사용할\s*수\s*없)|일시적으로\s*이용할\s*수\s*없|(?:dienst|server|system)\s+(?:ist\s+)?(?:derzeit\s+|vorübergehend\s+)?(?:überlastet|ausgelastet|nicht\s+verfügbar)|(?:service|serveur|système)\s+(?:est\s+)?(?:actuellement\s+|temporairement\s+)?(?:occupé|surchargé|indisponible)|(?:servicio|servidor|sistema)\s+(?:está\s+)?(?:actualmente\s+|temporalmente\s+)?(?:ocupado|sobrecargado|no\s+disponible)|(?:serviço|servidor|sistema)\s+(?:está\s+)?(?:atualmente\s+|temporariamente\s+)?(?:ocupado|sobrecarregado|indisponível)|(?:servizio|server|sistema)\s+(?:è\s+)?(?:attualmente\s+|temporaneamente\s+)?(?:occupato|sovraccarico|non\s+disponibile)|(?:сервис|сервер|система)\s+(?:сейчас\s+|временно\s+)?(?:перегружен[а-яё]*|занят[а-яё]*|недоступ[а-яё]*)/i.test(
+    /(?:视[频頻]|影片|图片|圖片|音频|音頻|配音|生成)?(?:服[务務](?:器)?|模型|引擎|系[统統]|后台|後台|后端|後端|上游|工具)(?:那[边邊]|这[边邊]|当前|目前|现在|現在|暂[时時]|暫時)?(?:说|說)?(?:当前|目前|现在|現在|暂[时時]|暫時)?(?:太忙|很忙|正忙|比较忙|比較忙|有点忙|有點忙|繁忙|拥堵|擁堵|挤爆|擠爆|过载|過載|不可用|暂[时時]不可用|暫時不可用|异常|異常|超时|超時|崩了|挂了|掛了)|(?:当前|目前|现在|現在)(?:太忙|很忙|过于繁忙|過於繁忙|非常繁忙|服[务務]繁忙|服[务務]拥堵)|(?:视[频頻]|影片|生成|渲染)超[时時]|(?:服[务務]器|[临臨][时時]|上游)(?:内部)?(?:错误|錯誤|故障)|(?:video\s+|image\s+|audio\s+|generation\s+)?(?:service|model|server|engine|backend|system|tool)\s+(?:is\s+)?(?:currently\s+|temporarily\s+|right\s+now\s+)?(?:too\s+|very\s+)?(?:busy|overloaded|congested|unavailable|down|timing\s+out|timed\s+out)|temporarily\s+(?:busy|unavailable|overloaded)|service\s+(?:currently\s+)?unavailable|internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|(?:generation|render)\s+timed?\s+out|high\s+(?:load|demand|traffic).{0,36}(?:try\s+again|could(?:n['’]t|\s+not)|failed|unable)|サービス(?:が|は)(?:現在)?(?:混み合|混雑|一時的に利用でき|利用でき|過負荷)|一時的に利用できません|モデル(?:が|は)(?:現在)?(?:混み合|混雑|過負荷)|서비스(?:가|는)\s*(?:현재)?\s*(?:혼잡|바쁘|과부하|일시적으로\s*사용할\s*수\s*없)|일시적으로\s*이용할\s*수\s*없|모델(?:이|은)\s*(?:현재)?\s*(?:혼잡|바쁘|과부하)|(?:dienst|server|system|modell)\s+(?:ist\s+)?(?:derzeit\s+|vorübergehend\s+)?(?:überlastet|ausgelastet|nicht\s+verfügbar)|(?:service|serveur|système|modèle)\s+(?:est\s+)?(?:actuellement\s+|temporairement\s+)?(?:occupé|surchargé|indisponible)|(?:servicio|servidor|sistema|modelo)\s+(?:está\s+)?(?:actualmente\s+|temporalmente\s+)?(?:ocupado|sobrecargado|no\s+disponible)|(?:serviço|servidor|sistema|modelo)\s+(?:está\s+)?(?:atualmente\s+|temporariamente\s+)?(?:ocupado|sobrecarregado|indisponível)|(?:servizio|server|sistema|modello)\s+(?:è\s+)?(?:attualmente\s+|temporaneamente\s+)?(?:occupato|sovraccarico|non\s+disponibile)|(?:сервис|сервер|система|модель)\s+(?:сейчас\s+|временно\s+)?(?:перегружен[а-яё]*|занят[а-яё]*|недоступ[а-яё]*)/i.test(
       s,
     )
   );
 }
 
 /**
- * 识别 Muse 回复中明确表达「本次未生成出来 / 未完成 / 最终文件不存在」的非交付失败措辞。
+ * 识别 Muse 回复中明确表达「本次未生成出来 / 没做出来 / 未完成 / 最终文件不存在」的非交付失败措辞。
  */
 export function hasMuseNonDeliveryFailureCue(text: string): boolean {
   const s = text.normalize('NFKC').replace(/\s+/g, ' ');
   return (
-    /[没沒]生成出[来來]|[没沒未]能完成|[没沒未]能生成|本次[没沒未](?:能)?(?:完成|生成|[产產]出)|最[终終]文件[还還]不存在|文件[还還]不存在|[还還]缺失|(?:生成|渲染|任[务務])失[败敗]|didn['’]t\s+(?:generate|complete|finish|produce)|could(?:n['’]t|\s+not)\s+(?:complete|generate|finish|produce)|failed\s+to\s+(?:generate|complete|render|produce)|was\s+not\s+(?:generated|produced|created)|does\s+not\s+exist|still\s+missing|生成できませんでした|完了できませんでした|생성하지\s*못했|완료하지\s*못했|konnte\s+nicht\s+(?:erstellt|abgeschlossen)|n['’]a\s+pas\s+pu\s+(?:générer|terminer)|no\s+se\s+pudo\s+(?:generar|completar)|não\s+foi\s+possível\s+(?:gerar|concluir)|impossibile\s+(?:generare|completare)|не\s+удалось\s+(?:сгенерировать|завершить)/i.test(
+    /[没沒](?:做|生|成|产|產|出|画|畫|录|錄)出[来來]|[没沒未]能(?:做成|做出|完成|生成|[产產]出)|(?:这|這|本)次[没沒未](?:能)?(?:做成|做出|完成|生成|[产產]出|成功)|最[终終]文件[还還]不存在|文件[还還]不存在|[还還]缺失|(?:生成|渲染|任[务務])失[败敗]|无法完成|無法完成|didn['’]t\s+(?:generate|complete|finish|produce|make)|could(?:n['’]t|\s+not)\s+(?:complete|generate|finish|produce|make)|failed\s+to\s+(?:generate|complete|render|produce)|was\s+not\s+(?:generated|produced|created)|does\s+not\s+exist|still\s+missing|生成できませんでした|完了できませんでした|作れませんでした|생성하지\s*못했|완료하지\s*못했|만들지\s*못했|konnte\s+nicht\s+(?:erstellt|abgeschlossen)|n['’]a\s+pas\s+pu\s+(?:générer|terminer)|no\s+se\s+pudo\s+(?:generar|completar)|não\s+foi\s+possível\s+(?:gerar|concluir)|impossibile\s+(?:generare|completare)|не\s+удалось\s+(?:сгенерировать|завершить)/i.test(
       s,
     )
   );

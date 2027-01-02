@@ -60,6 +60,7 @@ export interface PoolAttentionEvent {
 export interface PoolWorker {
   inspect(): Promise<Inspection>;
   submit(preview: DialogueProbe, paths: string[]): Promise<Submission>;
+  resume?(remoteId: string): Promise<void>;
   read(): Promise<Report>;
   collect(sample: DialogueProbe): Promise<Uint8Array | null>;
   decideApproval?(decision: 'allow_once' | 'deny', approvalId?: string): Promise<{ decided: number; remaining: number }>;
@@ -150,8 +151,12 @@ export class ProductionPool {
     const saved=this.get(this.marker(p,t));
     if (!saved) return;
     const {service,id,references,allowed}=JSON.parse(saved);
+    const validTarget =
+      t.pool === 'api'
+        ? Boolean(p.pool?.services?.some(s => s.id === service))
+        : Boolean(!p.pool?.protocolOnly && p.pool?.members?.includes(service));
     if (t.submission?.remoteId===id && typeof references==='string' && Array.isArray(allowed) &&
-        allowed.includes(service) && p.pool?.services?.some(s=>s.id===service)) {
+        allowed.includes(service) && validTarget) {
       return {resume:service as string,references,allowed:new Set<string>(allowed)};
     }
   }
@@ -597,8 +602,12 @@ export class ProductionPool {
   acquire(project:ProjectView,t:ProjectTask,exclude:Set<string>,allowed:Set<string>,resume?:string) {
     const used=[...this.leases];
     if (!project.pool || !this.host || used.filter(l=>l.root===project.root).length>=project.pool.parallel) return;
-    const selected=this.available(project,t,allowed).find(a=>(!resume || resume===a.id) && !exclude.has(a.id) &&
-      (t.pool==='api' || !used.some(l=>l.id===a.id)));
+    // 断点续追只读订阅已发出的任务、不消耗新额度，不受提交后产生的冷却/限额状态阻断
+    const selected = resume
+      ? this.candidates(project,t).find(a=>a.id===resume && allowed.has(a.id) && !exclude.has(a.id) &&
+          (t.pool==='api' || !used.some(l=>l.id===a.id)))
+      : this.available(project,t,allowed).find(a=>!exclude.has(a.id) &&
+          (t.pool==='api' || !used.some(l=>l.id===a.id)));
     if (!selected) return;
     const lease:Lease={root:project.root,key:t.key,id:selected.id,account:selected.name,shot:t.id+' v'+t.version,failures:0};
     this.leases.add(lease);
@@ -613,7 +622,17 @@ export class ProductionPool {
       } else worker=await this.host!.open(lease.id,{...t,prompt:generationPrompt(t)});
       if (lease.cancelled) {worker.close();return;}
       lease.worker=worker;
-      lease.inspection=resume?{state:'ready',preview:null}:await worker.inspect();
+      if (resume && t.pool === 'accounts') {
+        if (!t.submission?.remoteId || !worker.resume) {
+          throw new Error('原通道不支持断点续接，请核对原任务');
+        }
+        await worker.resume(t.submission.remoteId);
+        if (lease.cancelled) {worker.close();return;}
+        lease.inspection={state:'ready',preview:null};
+        lease.result={state:'sent',remoteId:t.submission.remoteId};
+      } else {
+        lease.inspection=resume?{state:'ready',preview:null}:await worker.inspect();
+      }
     });
     return lease;
   }

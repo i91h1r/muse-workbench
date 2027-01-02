@@ -1891,6 +1891,8 @@ export interface HatchNoiseClientOptions {
   tlsOptions?: Pick<tls.ConnectionOptions, 'ca' | 'rejectUnauthorized'>;
   httpBaseUrl?: string;
   wsBaseUrl?: string;
+  /** 是否在建连前执行 VM 唤醒轮询；断线重连场景可设为 false 避免慢节点拖超时 */
+  wakeVm?: boolean;
 }
 
 /**
@@ -1962,7 +1964,7 @@ export class HatchNoiseClient {
       httpRequest: mappedHttp,
       userAgent: this.opts.userAgent,
       acceptLanguage: this.opts.acceptLanguage,
-      wakeVm: true,
+      wakeVm: this.opts.wakeVm ?? true,
       allowOneTap: true,
       onCookiesUpdated: this.opts.onCookiesUpdated,
     });
@@ -2423,11 +2425,16 @@ export class HatchNoiseClient {
     }
   }
 
-  async downloadBytes(resourcePath: string, maxBytes = 128 * 1024 * 1024): Promise<Uint8Array> {
+  async downloadBytes(
+    resourcePath: string,
+    maxBytes = 128 * 1024 * 1024,
+    startOffset = 0,
+    onChunk?: (chunk: Buffer, nextOffset: number) => void,
+  ): Promise<Uint8Array> {
     const cleanPath = resourcePath.replace(/^sandbox:\/\//, '');
     if (!cleanPath) throw new MuseProtocolError('缺少沙箱成品路径');
     const chunks: Buffer[] = [];
-    let offset = 0;
+    let offset = Math.max(0, Math.floor(startOffset));
     while (true) {
       const res = await this.request(
         'POST',
@@ -2435,6 +2442,9 @@ export class HatchNoiseClient {
         { path: cleanPath, offset, len: 1024 * 1024 },
         55_000,
       );
+      if (res.status === 401 || res.status === 403) {
+        throw new MuseProtocolAuthError(`fs.read 返回 HTTP ${res.status}`);
+      }
       if (res.status !== 200) {
         throw new MuseProtocolError(`fs.read 返回 HTTP ${res.status}`);
       }
@@ -2451,12 +2461,18 @@ export class HatchNoiseClient {
       if (offset + chunk.length > maxBytes) {
         throw new MuseProtocolError('成品大小超过 128 MiB 上限');
       }
-      chunks.push(chunk);
-      offset += chunk.length;
+      if (chunk.length > 0) {
+        offset += chunk.length;
+        if (onChunk) {
+          onChunk(chunk, offset);
+        } else {
+          chunks.push(chunk);
+        }
+      }
       if (result.eof) break;
       if (chunk.length === 0) throw new MuseProtocolError('fs.read 返回空数据且未结束');
     }
-    return new Uint8Array(Buffer.concat(chunks));
+    return onChunk ? new Uint8Array(0) : new Uint8Array(Buffer.concat(chunks));
   }
 
   /**
