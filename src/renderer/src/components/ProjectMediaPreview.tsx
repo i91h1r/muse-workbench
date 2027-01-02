@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronLeft,
@@ -11,6 +11,10 @@ import {
   Maximize2,
   Music,
   Paperclip,
+  Pause,
+  Play,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 
@@ -27,6 +31,7 @@ export interface ProjectPreviewItem {
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|avif)$/i;
 const VIDEO_EXT_RE = /\.(mp4|webm|mov|mkv)$/i;
 const AUDIO_EXT_RE = /\.(wav|mp3|m4a|ogg|flac|aac)$/i;
+const AUDIO_RATES = [1, 1.25, 1.5, 2] as const;
 
 export function detectPreviewMediaKind(filePath: string): PreviewMediaKind | null {
   if (IMAGE_EXT_RE.test(filePath)) return 'image';
@@ -38,6 +43,24 @@ export function detectPreviewMediaKind(filePath: string): PreviewMediaKind | nul
 export function fileBaseName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
   return normalized.split('/').pop() || filePath;
+}
+
+export function fileExtBadge(filePath: string): string {
+  const base = fileBaseName(filePath);
+  const idx = base.lastIndexOf('.');
+  return idx > 0 ? base.slice(idx + 1).toUpperCase() : '';
+}
+
+export function formatMediaDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 export function joinProjectPath(baseDir: string | undefined, filePath: string): string {
@@ -141,107 +164,278 @@ export function ProjectFileChip({
   );
 }
 
-export function ProjectMediaCard({
+function InlineAudioCard({
   path,
-  missing,
-  versionKey,
+  url,
+  name,
+  onCopyPath,
+}: {
+  path: string;
+  url: string;
+  name: string;
+  onCopyPath?: (path: string) => void;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [loadErr, setLoadErr] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [muted, setMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [rateIdx, setRateIdx] = useState(0);
+  const ext = fileExtBadge(path);
+
+  useEffect(() => {
+    setLoadErr(false);
+    setPlaying(false);
+    setMuted(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setRateIdx(0);
+    const el = audioRef.current;
+    if (el) {
+      el.pause();
+      el.muted = false;
+      el.playbackRate = 1;
+    }
+  }, [url]);
+
+  const togglePlay = () => {
+    const el = audioRef.current;
+    if (!el || loadErr) return;
+    if (el.paused) {
+      void el.play().catch(() => setLoadErr(true));
+    } else {
+      el.pause();
+    }
+  };
+
+  const toggleMute = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    const next = !muted;
+    el.muted = next;
+    setMuted(next);
+  };
+
+  const cycleRate = () => {
+    const nextIdx = (rateIdx + 1) % AUDIO_RATES.length;
+    setRateIdx(nextIdx);
+    if (audioRef.current) {
+      audioRef.current.playbackRate = AUDIO_RATES[nextIdx];
+    }
+  };
+
+  const seek = (nextTime: number) => {
+    const el = audioRef.current;
+    if (!el || !Number.isFinite(nextTime)) return;
+    el.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  };
+
+  const pct = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+
+  return (
+    <div className="project-media-card project-media-card--audio">
+      <audio
+        ref={audioRef}
+        key={url}
+        src={url}
+        preload="metadata"
+        onLoadedMetadata={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d) && d > 0) setDuration(d);
+        }}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        onError={() => {
+          setPlaying(false);
+          setLoadErr(true);
+        }}
+      />
+
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="w-7 h-7 rounded-[10px] bg-[#2BBFA3]/16 text-[#0E735F] inline-flex items-center justify-center shrink-0">
+          <Music size={14} />
+        </span>
+        <div className="min-w-0 flex-1 flex items-center gap-1.5">
+          <span className="text-[12.5px] font-bold text-[#1A1B2E] truncate" title={path}>
+            {name}
+          </span>
+          {ext && <span className="project-media-badge is-audio shrink-0">{ext}</span>}
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            className="project-media-action"
+            onClick={() => void window.museApi.revealAssetInFinder(path)}
+          >
+            <FolderOpen size={12} />
+            打开目录
+          </button>
+          {onCopyPath && (
+            <button
+              type="button"
+              className="project-media-action !px-2"
+              title="复制完整路径"
+              aria-label="复制完整路径"
+              onClick={() => onCopyPath(path)}
+            >
+              <Copy size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {loadErr ? (
+        <div className="mt-2.5 px-3 py-2 rounded-[11px] bg-[#FFF4DF] text-[#845208] text-[11.5px] flex items-center gap-2">
+          <AlertTriangle size={13} className="shrink-0" />
+          <span>音频暂无法内联解码，可点击右上角「打开目录」在本地播放</span>
+        </div>
+      ) : (
+        <div className="mt-2.5 flex items-center gap-2.5 rounded-[13px] bg-white/92 border border-[#117561]/10 px-2.5 py-2">
+          <button
+            type="button"
+            onClick={togglePlay}
+            aria-label={playing ? '暂停播放' : '播放音频'}
+            className="w-8 h-8 rounded-full bg-[#117561] hover:bg-[#0D5E4E] text-white inline-flex items-center justify-center shrink-0 shadow-xs transition cursor-pointer"
+          >
+            {playing ? <Pause size={13} /> : <Play size={13} className="ml-0.5 fill-current" />}
+          </button>
+
+          <span className="text-[11px] font-semibold text-[#494E69] tabular-nums shrink-0 min-w-[34px]">
+            {formatMediaDuration(currentTime)}
+          </span>
+
+          <input
+            type="range"
+            aria-label="音频播放进度"
+            className="project-audio-range flex-1 min-w-0"
+            min={0}
+            max={duration || 0}
+            step={0.05}
+            value={Math.min(currentTime, duration || 0)}
+            disabled={duration <= 0}
+            style={{
+              background: `linear-gradient(90deg, #16977E ${pct}%, #E5E8F2 ${pct}%)`,
+            }}
+            onChange={(e) => seek(Number(e.target.value))}
+          />
+
+          <span className="text-[11px] font-semibold text-[#7A809C] tabular-nums shrink-0 min-w-[34px] text-right">
+            {duration > 0 ? formatMediaDuration(duration) : '--:--'}
+          </span>
+
+          <button
+            type="button"
+            onClick={cycleRate}
+            title="切换播放倍速"
+            className="h-6 px-2 rounded-full bg-[#F3F2FC] hover:bg-[#E7E3FF] text-[#594AE0] text-[10.5px] font-extrabold tabular-nums shrink-0 transition cursor-pointer"
+          >
+            {AUDIO_RATES[rateIdx]}×
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleMute}
+            aria-label={muted ? '取消静音' : '静音'}
+            className="w-6 h-6 rounded-full hover:bg-[#F3F2FC] text-[#595F7D] hover:text-[#1A1B2E] inline-flex items-center justify-center shrink-0 transition cursor-pointer"
+          >
+            {muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InlineImageCard({
+  path,
+  url,
+  name,
   onPreview,
   onCopyPath,
 }: {
   path: string;
-  missing?: boolean;
-  versionKey?: string | number;
+  url: string;
+  name: string;
   onPreview: (path: string) => void;
   onCopyPath?: (path: string) => void;
 }) {
   const [loadErr, setLoadErr] = useState(false);
-  const name = fileBaseName(path);
-  const kind = missing ? null : detectPreviewMediaKind(path);
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  const ext = fileExtBadge(path);
 
   useEffect(() => {
     setLoadErr(false);
-  }, [path, versionKey]);
+    setDims(null);
+  }, [url]);
 
-  if (!kind || missing) {
-    return <ProjectFileChip path={path} missing={missing} versionKey={versionKey} onPreview={onPreview} />;
-  }
-
-  const url = projectMediaUrl(path, versionKey);
+  const ratioLabel = dims
+    ? dims.h > dims.w * 1.05
+      ? '竖图'
+      : dims.w > dims.h * 1.05
+        ? '横图'
+        : '方图'
+    : '';
 
   return (
-    <div className="project-media-card">
+    <div className="project-media-card project-media-card--split">
       {loadErr ? (
-        <div className="px-4 py-4 bg-[#F7F6FD] text-[#656988] text-[12px] flex items-center gap-2">
-          <AlertTriangle size={14} className="text-[#BC730E] shrink-0" />
-          <span>预览加载失败，可点击右侧「打开目录」在本地查看</span>
+        <div className="w-[120px] h-[96px] rounded-[11px] bg-[#F7F6FD] text-[#845208] text-[11px] flex flex-col items-center justify-center gap-1 px-2 text-center shrink-0">
+          <AlertTriangle size={15} />
+          <span>预览失败</span>
         </div>
-      ) : kind === 'image' ? (
+      ) : (
         <button
           type="button"
-          className="group relative block w-full bg-[#141519]/92 cursor-zoom-in overflow-hidden"
+          className="group relative shrink-0 rounded-[11px] overflow-hidden bg-[#F2F1FA] ring-1 ring-[#1A1B2E]/[0.07] cursor-zoom-in self-start"
           title="点击全屏放大预览"
           onClick={() => onPreview(path)}
         >
           <img
             src={url}
             alt={name}
+            onLoad={(e) => {
+              const { naturalWidth: w, naturalHeight: h } = e.currentTarget;
+              if (w > 0 && h > 0) setDims({ w, h });
+            }}
             onError={() => setLoadErr(true)}
-            className="max-h-56 w-full object-contain transition-transform duration-300 group-hover:scale-[1.015]"
+            className="block max-h-[188px] max-w-[240px] w-auto h-auto object-contain transition-transform duration-300 group-hover:scale-[1.02]"
           />
-          <span className="absolute bottom-2.5 right-2.5 inline-flex items-center gap-1 rounded-full bg-black/60 backdrop-blur-sm px-2.5 py-1 text-[11px] font-semibold text-white opacity-0 group-hover:opacity-100 transition">
-            <Maximize2 size={11} />
-            放大预览
+          <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full bg-black/58 backdrop-blur-sm px-2 py-0.5 text-[10.5px] font-semibold text-white opacity-0 group-hover:opacity-100 transition">
+            <Maximize2 size={10} />
+            放大
           </span>
         </button>
-      ) : kind === 'video' ? (
-        <div className="bg-[#141519]">
-          <video
-            key={url}
-            src={url}
-            controls
-            preload="metadata"
-            onError={() => setLoadErr(true)}
-            className="max-h-60 w-full block"
-          />
-        </div>
-      ) : (
-        <div className="px-3.5 py-3 bg-gradient-to-r from-[#F5F4FE] via-white to-[#EBFAF6] space-y-2">
-          <div className="flex items-center gap-2 text-[11.5px] font-bold text-[#0E735F]">
-            <span className="w-6 h-6 rounded-full bg-[#2BBFA3]/18 text-[#0E735F] inline-flex items-center justify-center shrink-0">
-              <Music size={13} />
-            </span>
-            <span className="truncate">{name}</span>
-          </div>
-          <audio
-            key={url}
-            src={url}
-            controls
-            preload="metadata"
-            onError={() => setLoadErr(true)}
-            className="w-full h-9"
-          />
-        </div>
       )}
 
-      <div className="px-3 py-2 bg-white/95 border-t border-[#1A1B2E]/[0.06] flex items-center gap-2 flex-wrap">
-        <span className="inline-flex items-center gap-1.5 min-w-0 flex-1 text-[11.5px] font-bold text-[#1A1B2E]">
-          {kind === 'video' ? (
-            <Film size={13} className="text-[#6255BF] shrink-0" />
-          ) : kind === 'audio' ? (
-            <Music size={13} className="text-[#0E7D67] shrink-0" />
-          ) : (
-            <ImageIcon size={13} className="text-[#6255BF] shrink-0" />
-          )}
-          <span className="truncate" title={path}>
+      <div className="min-w-[180px] flex-1 flex flex-col justify-between gap-3 py-0.5">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-semibold text-[#656988]">
+            <span className="project-media-badge">
+              <ImageIcon size={11} />
+              {ext || 'IMAGE'}
+            </span>
+            {dims && (
+              <span className="tabular-nums">
+                {dims.w} × {dims.h}
+              </span>
+            )}
+            {ratioLabel && <span>· {ratioLabel}</span>}
+          </div>
+          <div className="text-[12.5px] font-bold text-[#1A1B2E] break-all leading-snug select-text" title={path}>
             {name}
-          </span>
-        </span>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            className="project-media-action"
-            onClick={() => onPreview(path)}
-          >
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <button type="button" className="project-media-action" onClick={() => onPreview(path)}>
             <Maximize2 size={12} />
             放大预览
           </button>
@@ -267,6 +461,202 @@ export function ProjectMediaCard({
         </div>
       </div>
     </div>
+  );
+}
+
+function InlineVideoCard({
+  path,
+  url,
+  name,
+  onPreview,
+  onCopyPath,
+}: {
+  path: string;
+  url: string;
+  name: string;
+  onPreview: (path: string) => void;
+  onCopyPath?: (path: string) => void;
+}) {
+  const [loadErr, setLoadErr] = useState(false);
+  const [meta, setMeta] = useState<{ w: number; h: number; duration: number } | null>(null);
+  const ext = fileExtBadge(path);
+
+  useEffect(() => {
+    setLoadErr(false);
+    setMeta(null);
+  }, [url]);
+
+  const isPortrait = meta ? meta.h > meta.w * 1.05 : false;
+  const metaSummary = [
+    meta && meta.w > 0 && meta.h > 0 ? `${meta.w} × ${meta.h}` : '',
+    meta && meta.duration > 0 ? formatMediaDuration(meta.duration) : '',
+    meta ? (isPortrait ? '竖屏' : meta.w > meta.h * 1.05 ? '横屏' : '方形') : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const actions = (
+    <div className="flex items-center gap-1.5 flex-wrap">
+      <button type="button" className="project-media-action" onClick={() => onPreview(path)}>
+        <Maximize2 size={12} />
+        放大预览
+      </button>
+      <button
+        type="button"
+        className="project-media-action"
+        onClick={() => void window.museApi.revealAssetInFinder(path)}
+      >
+        <FolderOpen size={12} />
+        打开目录
+      </button>
+      {onCopyPath && (
+        <button
+          type="button"
+          className="project-media-action !px-2"
+          title="复制完整路径"
+          aria-label="复制完整路径"
+          onClick={() => onCopyPath(path)}
+        >
+          <Copy size={12} />
+        </button>
+      )}
+    </div>
+  );
+
+  if (loadErr) {
+    return (
+      <div className="project-media-card px-3.5 py-3 flex items-center justify-between gap-3 flex-wrap">
+        <div className="flex items-center gap-2 text-[12px] text-[#845208] min-w-0">
+          <AlertTriangle size={14} className="shrink-0" />
+          <span className="truncate" title={path}>
+            {name} · 预览加载失败
+          </span>
+        </div>
+        {actions}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={
+        isPortrait
+          ? 'project-media-card project-media-card--split'
+          : 'project-media-card project-media-card--video-landscape'
+      }
+    >
+      <div
+        className={
+          isPortrait
+            ? 'w-[216px] shrink-0 rounded-[11px] overflow-hidden bg-[#141519] ring-1 ring-black/10 self-start'
+            : 'bg-[#141519]'
+        }
+      >
+        <video
+          key={url}
+          src={url}
+          controls
+          preload="metadata"
+          onLoadedMetadata={(e) => {
+            const el = e.currentTarget;
+            setMeta({
+              w: el.videoWidth,
+              h: el.videoHeight,
+              duration: Number.isFinite(el.duration) ? el.duration : 0,
+            });
+          }}
+          onError={() => setLoadErr(true)}
+          className={
+            isPortrait
+              ? 'w-full max-h-[250px] block object-contain'
+              : 'w-full max-h-[248px] block object-contain'
+          }
+        />
+      </div>
+
+      {isPortrait ? (
+        <div className="min-w-[180px] flex-1 flex flex-col justify-between gap-3 py-0.5">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex items-center gap-1.5 flex-wrap text-[11px] font-semibold text-[#656988]">
+              <span className="project-media-badge">
+                <Film size={11} />
+                {ext || 'VIDEO'}
+              </span>
+              {metaSummary && <span className="tabular-nums">{metaSummary}</span>}
+            </div>
+            <div className="text-[12.5px] font-bold text-[#1A1B2E] break-all leading-snug select-text" title={path}>
+              {name}
+            </div>
+          </div>
+          {actions}
+        </div>
+      ) : (
+        <div className="px-3 py-2 bg-white/95 border-t border-[#1A1B2E]/[0.06] flex items-center gap-2 flex-wrap">
+          <div className="inline-flex items-center gap-1.5 min-w-0 flex-1">
+            <span className="project-media-badge shrink-0">
+              <Film size={11} />
+              {ext || 'VIDEO'}
+            </span>
+            <span className="text-[12px] font-bold text-[#1A1B2E] truncate" title={path}>
+              {name}
+            </span>
+            {metaSummary && (
+              <span className="text-[11px] font-semibold text-[#7A809C] tabular-nums shrink-0">
+                {metaSummary}
+              </span>
+            )}
+          </div>
+          {actions}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProjectMediaCard({
+  path,
+  missing,
+  versionKey,
+  onPreview,
+  onCopyPath,
+}: {
+  path: string;
+  missing?: boolean;
+  versionKey?: string | number;
+  onPreview: (path: string) => void;
+  onCopyPath?: (path: string) => void;
+}) {
+  const name = fileBaseName(path);
+  const kind = missing ? null : detectPreviewMediaKind(path);
+
+  if (!kind || missing) {
+    return <ProjectFileChip path={path} missing={missing} versionKey={versionKey} onPreview={onPreview} />;
+  }
+
+  const url = projectMediaUrl(path, versionKey);
+
+  if (kind === 'audio') {
+    return <InlineAudioCard path={path} url={url} name={name} onCopyPath={onCopyPath} />;
+  }
+  if (kind === 'image') {
+    return (
+      <InlineImageCard
+        path={path}
+        url={url}
+        name={name}
+        onPreview={onPreview}
+        onCopyPath={onCopyPath}
+      />
+    );
+  }
+  return (
+    <InlineVideoCard
+      path={path}
+      url={url}
+      name={name}
+      onPreview={onPreview}
+      onCopyPath={onCopyPath}
+    />
   );
 }
 
