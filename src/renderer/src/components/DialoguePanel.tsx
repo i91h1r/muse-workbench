@@ -12,11 +12,12 @@ export function dialogueBadge(task: ProjectTask) {
   if (task.muse?.state === 'awaiting_decision') return '待决策';
 }
 
-export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onPreviewFile }: {
+export function DialoguePanel({ task, open, stop, onDecideApproval, onReplyOption, baseDir, onPreviewFile }: {
   task: ProjectTask;
   open?: () => void;
   stop: () => void;
   onDecideApproval?: (decision: 'allow_once' | 'deny', approvalId?: string) => Promise<void>;
+  onReplyOption?: (option: string) => Promise<void>;
   baseDir?: string;
   onPreviewFile?: (path: string) => void;
 }) {
@@ -24,6 +25,7 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
   const replies = muse?.replies ?? [];
   const [history, setHistory] = useState('');
   const [deciding, setDeciding] = useState<'allow_once' | 'deny' | null>(null);
+  const [sendingOption, setSendingOption] = useState<string | null>(null);
   const latest = history === '';
   const item = latest ? replies.at(-1) : replies[Number(history)];
   const approval = muse?.approval;
@@ -33,6 +35,15 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
     muse?.state === 'needs_approval' &&
     approval?.canDecide &&
     onDecideApproval,
+  );
+  const canDirectReplyOption = Boolean(
+    latest &&
+    task.pool === 'accounts' &&
+    task.status !== 'delivered' &&
+    !task.workflow &&
+    task.submission?.state === 'sent' &&
+    (muse?.state === 'awaiting_decision' || muse?.state === 'request_limit') &&
+    onReplyOption,
   );
   const pendingCount = approval?.pendingCount ?? 1;
 
@@ -44,6 +55,16 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
       await onDecideApproval(decision, pendingCount > 1 ? undefined : approval?.approvalId);
     } finally {
       setDeciding(null);
+    }
+  };
+
+  const submitOption = async (option: string) => {
+    if (!onReplyOption || sendingOption) return;
+    setSendingOption(option);
+    try {
+      await onReplyOption(option);
+    } finally {
+      setSendingOption(null);
     }
   };
 
@@ -167,9 +188,32 @@ export function DialoguePanel({ task, open, stop, onDecideApproval, baseDir, onP
         )}
         {!!item.options.length && <div className="space-y-1.5 select-text">
           <div className="text-[11.5px] text-[#6159A2]">
-            {latest && (muse?.state === 'awaiting_decision' || muse?.state === 'request_limit') ? '待决策 · 请在 Muse 原页选择' : '当时的选项'}
+            {canDirectReplyOption
+              ? '待决策 · 点击选项直接回复 Muse（无需打开网页）'
+              : latest && (muse?.state === 'awaiting_decision' || muse?.state === 'request_limit')
+                ? '待决策 · 请在 Muse 原页选择'
+                : '当时的选项'}
           </div>
-          {item.options.map((option, i) => <p key={i} className="dialogue-option">{i+1}　{option}</p>)}
+          {canDirectReplyOption ? (
+            <div className="flex flex-col gap-1.5">
+              {item.options.map((option, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  disabled={sendingOption !== null}
+                  onClick={() => void submitOption(option)}
+                  className="dialogue-option text-left flex items-center justify-between gap-2 hover:bg-[#ECE8FE] hover:border-[#6E5FF2]/35 transition cursor-pointer disabled:opacity-55"
+                >
+                  <span>{i + 1}　{option}</span>
+                  <span className="shrink-0 text-[11px] font-bold text-[#594AE0]">
+                    {sendingOption === option ? '发送中…' : '点击发送'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            item.options.map((option, i) => <p key={i} className="dialogue-option">{i + 1}　{option}</p>)
+          )}
         </div>}
       </div>}
     </section>

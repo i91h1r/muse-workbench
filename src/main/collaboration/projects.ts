@@ -4,7 +4,7 @@ import { basename, extname, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   CAPABILITIES_NAME, CLI_WORKER_COMMANDS, CLI_WORKER_KINDS, CLI_WORKER_LABELS,
-  CONFIG_NAME as CONFIG, GUIDE_NAME, isMuseRegionRestrictedText, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
+  CONFIG_NAME as CONFIG, GUIDE_NAME, isMuseRegionRestrictedText, isMuseServiceBusyText, outputMediaKind, type CliWorkerBinaryStatus, type CliWorkerKind, type CliWorkerRuntimeState,
   type CliWorkersSettings, type DeliverableMediaKind, type DeskState, type ProjectCapabilitiesSnapshot, type ProjectChoice, type ProjectConfig,
   type ProjectTask, type ProjectView, type PublicUpload, type TaskInput, type TaskUpdate, type DeskAction, type DialogueTarget,
   type SendResult, type DialogueProbe, type AgentSettings, type AgentName, type PoolInput, museLimitKind, limitLabels,
@@ -19,7 +19,7 @@ import { checkWorkflow, fileHash, hash, issue, referenceStamp, stage, successor,
 import { directory, inspectPath, message, readSmall, saveFile, validateConfig, validateTask } from './files';
 import { detectMediaFromMagicBytes } from '../downloads/pageMediaScanner';
 import { dialogueGuide, guide, originalGuide, previousGuide, v5Guide, v6Guide, v7Guide, v8Guide, v8MultiGuide, v9Guide, v10Guide } from './guide';
-import { confirmedQuotaFailure, confirmedRegionRestrictionFailure, manualReply, nextDialogue, observe, stopReason, validateDialogue, type ReadDialogue, type Subscription } from './dialogue';
+import { confirmedQuotaFailure, confirmedRegionRestrictionFailure, confirmedServiceBusyFailure, manualReply, nextDialogue, observe, stopReason, validateDialogue, type ReadDialogue, type Subscription } from './dialogue';
 
 const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 type Project = Pick<ProjectView, 'config' | 'root' | 'paused' | 'agents' | 'pool' | 'cliWorkers'>;
@@ -242,6 +242,97 @@ export class ProjectDesk {
       }
     }
     return result;
+  }
+
+  async replyOption(root: string, key: string, option: string) {
+    const project = this.projects.find(p => p.root === root);
+    if (!project || project.paused) throw new Error('项目已暂停或解除关联');
+    const cleanOption = typeof option === 'string' ? option.trim() : '';
+    if (!cleanOption || cleanOption.length > 240) throw new Error('无效的选项内容');
+
+    const view: ProjectView = { ...project, tasks: [], errors: [] };
+    await this.scanProject(view);
+    const task = view.tasks.find(t => t.key === key);
+    if (!task) throw new Error('任务不存在或已变更，请刷新');
+    if (task.pool !== 'accounts') throw new Error('仅后台账号池任务支持卡片直发选项');
+    if (task.status === 'delivered' || task.workflow) throw new Error('该任务已结束或已转交，无法继续回复');
+    if (task.submission?.state !== 'sent' || !task.submission.account) {
+      throw new Error('该任务尚未绑定已发送账号，请去 Muse 原页处理');
+    }
+    const latestReply = task.muse?.replies?.at(-1);
+    if (!latestReply?.options?.includes(cleanOption)) {
+      throw new Error('该选项已失效，请刷新后重试');
+    }
+
+    const accountName = task.submission.account;
+    const accountId = (project.pool?.members ?? []).find(id => this.host?.name(id) === accountName);
+    if (!accountId || !this.host) {
+      throw new Error(`账号「${accountName}」已不在本项目后台账号池中，请前往原页操作`);
+    }
+
+    const live = this.activeJobs.get(root) ?? new Map<string, Job>();
+    this.activeJobs.set(root, live);
+    const existingJob = live.get(key);
+    const existingLease = existingJob?.lease;
+    const canReuseLease = Boolean(
+      existingLease &&
+      !existingLease.cancelled &&
+      existingLease.id === accountId &&
+      existingLease.worker?.replyOption,
+    );
+    if (!canReuseLease && this.pool.occupied(accountId)) {
+      throw new Error(`账号「${accountName}」正在执行其他任务，请等待完成后再点击选项`);
+    }
+
+    let worker = canReuseLease ? existingLease!.worker! : undefined;
+    let newlyOpened = false;
+    if (!worker) {
+      worker = await this.host.open(accountId, { ...task, prompt: cleanOption });
+      newlyOpened = true;
+    }
+    if (!worker.replyOption) {
+      if (newlyOpened) worker.close();
+      throw new Error('当前账号通道暂不支持卡片直发选项，请前往 Muse 原页点击');
+    }
+
+    const res = await worker.replyOption(cleanOption);
+    if (res.state !== 'sent') {
+      if (newlyOpened) worker.close();
+      if (res.state === 'login') throw new Error(`账号「${accountName}」登录态已失效，请重新登录后再试`);
+      if (res.state === 'rate') throw new Error(`账号「${accountName}」请求过于频繁，请稍后再点`);
+      if (res.state === 'quota') throw new Error(`账号「${accountName}」额度不足，请换号重试`);
+      throw new Error('发送选项失败，请重试或前往 Muse 原页点击');
+    }
+
+    const lease = canReuseLease
+      ? existingLease!
+      : this.pool.attach(view, task, accountId, accountName, worker);
+    lease.result = { state: 'sent' };
+    lease.failures = 0;
+    lease.downloads = 0;
+    lease.sample = undefined;
+    lease.preventRetry = false;
+    lease.error = false;
+    lease.pending = false;
+    delete lease.report;
+    delete lease.data;
+
+    const allowed = existingJob?.allowed ?? new Set(project.pool?.members ?? [accountId]);
+    allowed.add(accountId);
+    const job: Job = existingJob ?? { allowed };
+    job.allowed = allowed;
+    job.lease = lease;
+    live.set(key, job);
+
+    const nextSub = { ...task.submission, state: 'sent' as const, progress: 20 };
+    delete nextSub.reason;
+    delete nextSub.waiting;
+    await this.writeReceipt(view, task, {
+      status: 'working',
+      updatedAt: new Date().toISOString(),
+      muse: { state: 'answered', replies: task.muse!.replies },
+      submission: nextSub,
+    });
   }
 
   private buildCapabilitiesSnapshot(
@@ -912,11 +1003,30 @@ export class ProjectDesk {
         }
         await this.advancePool(project,task,job,job.lease);
       } catch (error) {
+        let partialMuse = task.muse;
+        try {
+          const partial = job.lease?.worker?.getPartialReply?.();
+          if (partial && (partial.text || partial.options.length > 0)) {
+            const candidate = nextDialogue(
+              task.muse,
+              { text: partial.text, options: partial.options, expires: [], media: [], streaming: false },
+              'muse',
+            );
+            if (candidate && json(candidate) !== json(task.muse)) {
+              partialMuse = candidate;
+            }
+          }
+        } catch {
+          // ignore partial reply extraction errors
+        }
         if (job.lease) this.pool.release(job.lease);
         delete job.lease;
         const previous=task.submission!;
         const state=previous.state==='queued'?'held':previous.state==='submitting'?'uncertain':previous.state;
-        await this.writeReceipt(project,task,{submission:{...previous,state,reason:message(error)}});
+        await this.writeReceipt(project,task,{
+          ...(partialMuse && json(partialMuse) !== json(task.muse) ? { muse: partialMuse } : {}),
+          submission:{...previous,state,reason:message(error)},
+        });
       }
     }
   }
@@ -1376,6 +1486,52 @@ export class ProjectDesk {
       });
       finish();
     };
+    const serviceBusy = async (muse?: ProjectTask['muse'], errorText?: string) => {
+      // 上游生成服务当前繁忙属于临时拥堵，不破坏周额度记录，仅对当前账号短冷却 2 分钟
+      this.pool.update(l, 'rate');
+      const reason = '视频/生成服务当前繁忙，本次未产出成品';
+      job.allowed!.delete(l.id);
+      this.pool.forget(project, task);
+      const hasBackup = this.pool.available(project, task, job.allowed!).length > 0;
+      if (!hasBackup && muse?.state === 'awaiting_decision' && muse.replies.at(-1)?.options.length) {
+        const waitReason = '服务当前繁忙且暂无其他备用号，可直接点击下方按钮重试（无需开网页）';
+        await this.writeReceipt(project, task, {
+          muse,
+          submission: { ...sub, state: sub.state === 'sent' ? 'sent' : 'held', reason: waitReason },
+        });
+        const optPreview = muse.replies.at(-1)?.options.slice(0, 2).join(' / ') || '';
+        this.host?.onAttention?.({
+          accountId: l.id,
+          accountName: l.account,
+          kind: 'awaiting_decision',
+          summary: optPreview ? `服务繁忙，可直点选项：${optPreview}` : waitReason,
+          taskTitle: task.title,
+        });
+        finish();
+        return;
+      }
+      const workflow = stage(
+        project,
+        hasBackup ? 'rebuild' : 'no_account',
+        hasBackup
+          ? `${reason}，已短冷却 ${l.account} 并自动换号续跑`
+          : `${errorText ? reason : '生成服务当前繁忙'}，等待其他可用账号`,
+        task.agent,
+      );
+      job.ticket = workflow.ticket;
+      await this.writeReceipt(project, task, {
+        muse,
+        workflow,
+        updatedAt: workflow.at,
+        submission: {
+          ...sub,
+          state: sub.state === 'sent' ? 'sent' : 'held',
+          reason,
+          attempts: [{ account: l.account, reason, at: workflow.at }],
+        },
+      });
+      finish();
+    };
     if (sub.state==='queued') {
       const check=l.inspection;
       if (l.error || !check || check.state!=='ready') {
@@ -1441,6 +1597,10 @@ export class ProjectDesk {
       const {sample,progress,failure,retryAt,errorText,settled,noMediaReply}=report;
       if (failure==='quota') return quota(undefined, retryAt, errorText);
       if (failure==='region') return regionRestricted(undefined, errorText);
+      if (failure==='service_busy') {
+        const busyMuse = sample && 'text' in sample ? nextDialogue(task.muse, sample, 'muse') : task.muse;
+        return serviceBusy(busyMuse, errorText);
+      }
       if (failure) {
         if (failure==='login') this.pool.update(l,'login');
         else if (failure==='rate') this.pool.update(l,'rate');
@@ -1455,8 +1615,11 @@ export class ProjectDesk {
       const sampleIsRegionRestricted = Boolean(
         sample && 'text' in sample && !sample.media.length && isMuseRegionRestrictedText(sample.text),
       );
+      const sampleIsServiceBusy = Boolean(
+        sample && 'text' in sample && !sample.media.length && isMuseServiceBusyText(sample.text),
+      );
       if (sample && ('approval' in sample || 'limit' in sample && sample.kind!=='quota' ||
-          'text' in sample && (sample.media.length || (sample.options.length && !sampleIsRegionRestricted)))) l.preventRetry=true;
+          'text' in sample && (sample.media.length || (sample.options.length && !sampleIsRegionRestricted && !sampleIsServiceBusy)))) l.preventRetry=true;
       const content=sample && 'text' in sample;
       const stable=content && !sample.streaming && (task.pool==='api' || Boolean(settled) || Boolean(noMediaReply) || l.sample===json(sample));
       l.sample=content && !sample.streaming?json(sample):undefined;
@@ -1465,6 +1628,7 @@ export class ProjectDesk {
         const next=nextDialogue(task.muse,sample,'muse');
         if (next && !l.preventRetry && stable && confirmedQuotaFailure(next)) return quota(next);
         if (next && !l.preventRetry && stable && confirmedRegionRestrictionFailure(next)) return regionRestricted(next);
+        if (next && !l.preventRetry && stable && confirmedServiceBusyFailure(next)) return serviceBusy(next);
         if (noMediaReply && next) {
           const replyText = next.replies.at(-1)?.text ?? '';
           if (!l.preventRetry && (next.limitKind === 'quota' || museLimitKind(replyText) === 'quota')) {
@@ -1472,6 +1636,9 @@ export class ProjectDesk {
           }
           if (!l.preventRetry && isMuseRegionRestrictedText(replyText)) {
             return regionRestricted(next, replyText);
+          }
+          if (!l.preventRetry && confirmedServiceBusyFailure(next)) {
+            return serviceBusy(next, replyText);
           }
           const reason = 'Muse 回复了建议或说明，未生成目标成品（已回传给助手）';
           await this.writeReceipt(project, task, {

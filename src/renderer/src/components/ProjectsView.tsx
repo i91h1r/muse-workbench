@@ -998,6 +998,25 @@ export function ProjectsView({
                                 }
                               : undefined
                           }
+                          onReplyOption={
+                            task.pool === 'accounts'
+                              ? async (option) => {
+                                  try {
+                                    await run(
+                                      {
+                                        type: 'reply_option',
+                                        root: project.root,
+                                        key: task.key,
+                                        option,
+                                      },
+                                      '已通过纯协议回复 Muse，正在继续等待成品',
+                                    );
+                                  } catch (err) {
+                                    fail(err);
+                                  }
+                                }
+                              : undefined
+                          }
                           stop={() =>
                             void run(
                               { type: 'sync', root: project.root, key: task.key },

@@ -4,13 +4,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import type { ProjectTask } from '../../src/shared/collaboration';
+import {
+  hasMuseNonDeliveryFailureCue,
+  isMuseServiceBusyText,
+  type ProjectTask,
+} from '../../src/shared/collaboration';
 import type { PoolWorker } from '../../src/main/collaboration/pool';
 import { ProjectDesk } from '../../src/main/collaboration/projects';
 import { openAppDatabase } from '../../src/main/storage/database';
 import {
   MuseCvmUnsupportedError,
   MuseProtocolAuthError,
+  MuseProtocolError,
   MuseProtocolRateLimitError,
 } from '../../src/main/protocol/noiseClient';
 import {
@@ -22,7 +27,7 @@ import {
 } from '../../src/main/protocol/protocolWorker';
 import { parseAgentDecisionJson } from '../../src/main/collaboration/agents';
 import { detectMediaFromMagicBytes } from '../../src/main/downloads/pageMediaScanner';
-import { nextDialogue } from '../../src/main/collaboration/dialogue';
+import { confirmedServiceBusyFailure, nextDialogue } from '../../src/main/collaboration/dialogue';
 import { describeTask } from '../../src/shared/taskProgress';
 
 function makeTask(overrides: Partial<ProjectTask> = {}): ProjectTask {
@@ -2406,6 +2411,394 @@ describe('NativeProtocolWorker PoolWorker adapter', () => {
       expect(regRep.failure).toBe('region');
       expect(regRep.errorText).toContain('地区限制');
       wReg.close();
+
+      // 8a) v0.1.10: read() automatically reconnects with backoff after mid-generation WS/subscribe drops and recovers video
+      let rcIdx = 0;
+      const rc1 = new FakeProtocolClient();
+      const rc2 = new FakeProtocolClient();
+      rc2.connectError = new MuseProtocolError('proxy transient drop');
+      const rc3 = new FakeProtocolClient();
+      rc3.downloadData = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+      const wRc = createNativeProtocolWorker({
+        task: makeTask({ output: 'EP03_S43_macro_v2.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        maxReadReconnects: 4,
+        readReconnectDelayMs: 15,
+        clientFactory: () => {
+          rcIdx += 1;
+          if (rcIdx === 1) return rc1;
+          if (rcIdx === 2) return rc2;
+          return rc3;
+        },
+      });
+      await wRc.inspect();
+      expect(await wRc.submit(null, [])).toEqual({ state: 'sent' });
+      const rcNid = String(rc1.streamPayloads[0]?.node_id ?? '');
+      rc1.events.push(
+        { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: rcNid }, text: '已按规格开始生成 EP03_S43_macro_v2' } },
+        { seq: 2, event: 'delta.message_done', payload: { chat_context: { device_id: rcNid }, message_id: 'm1', status: 'completed' } },
+      );
+      const firstTick = await wRc.read();
+      expect(firstTick.progress).toBe(85);
+      rc1.closed = true;
+      const dropTick1 = await wRc.read();
+      expect(dropTick1.failure).toBeUndefined();
+      await new Promise((r) => setTimeout(r, 25));
+      rc3.events.push(
+        {
+          seq: 10,
+          event: 'delta.presentation',
+          payload: {
+            chat_context: { device_id: rcNid },
+            resources: [{ path: 'sandbox://workspace/out/EP03_S43_macro_v2.mp4', mime: 'video/mp4' }],
+          },
+        },
+        { seq: 11, event: 'delta.message_done', payload: { chat_context: { device_id: rcNid }, message_id: 'm2', status: 'completed' } },
+      );
+      const recoveredTick = await wRc.read();
+      expect(recoveredTick.progress).toBe(100);
+      expect(recoveredTick.sample && 'media' in recoveredTick.sample && recoveredTick.sample.media[0]?.kind).toBe('video');
+      expect(rcIdx).toBe(3);
+      const rcBytes = await wRc.collect(recoveredTick.sample);
+      expect(rcBytes).toEqual(rc3.downloadData);
+      wRc.close();
+
+      // 8b) v0.1.10: Verbatim Muse-17 "视频生成服务当前繁忙，本次没能完成" + anchor image + regenerate option -> service_busy
+      const busyText =
+        '已按图1鼓面木槌、图2破晓晨光的规格开始生成 EP03_S43_macro_v2（3秒、9:16、720p、24fps），只在对话里返回成品。\n' +
+        '这一条没生成出来：视频生成服务当前繁忙，本次没能完成，整段 3 秒击鼓镜头（0.8s 与 2.0s 两次重砸鼓心）还缺失，最终文件还不存在。准备工作已经做好并保留：首帧锚点已按图1鼓面肌理与图2破晓晨光合成。';
+      expect(isMuseServiceBusyText(busyText)).toBe(true);
+      expect(hasMuseNonDeliveryFailureCue(busyText)).toBe(true);
+      expect(isPreGenerationStatusText(busyText)).toBe(false);
+      expect(isMuseServiceBusyText('The video generation service is currently busy, could not complete this render.')).toBe(true);
+      expect(isMuseServiceBusyText('サービスが混み合っているため生成できませんでした')).toBe(true);
+      expect(isMuseServiceBusyText('当前系统不繁忙，视频已生成完成')).toBe(false);
+      expect(
+        confirmedServiceBusyFailure({
+          state: 'awaiting_decision',
+          replies: [
+            {
+              text: busyText,
+              options: ['好，重新生成 EP03_S43_macro_v2'],
+              expires: [],
+              media: [],
+              source: 'muse',
+              at: new Date().toISOString(),
+            },
+          ],
+        }),
+      ).toBe(true);
+
+      const busyClient = new FakeProtocolClient();
+      const wBusy = createNativeProtocolWorker({
+        task: makeTask({ output: 'EP03_S43_macro_v2.mp4' }),
+        loadCookies: async () => ({ cookies: { hatch_sess: 'sess' }, cookiesExp: {} }),
+        saveCookies: async () => {},
+        resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+        userAgent: 'TestUA',
+        acceptLanguage: 'zh-CN',
+        clientFactory: () => busyClient,
+      });
+      await wBusy.inspect();
+      await wBusy.submit(null, []);
+      const bNid = String(busyClient.streamPayloads[0]?.node_id ?? '');
+      busyClient.events.push(
+        { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: bNid }, text: busyText } },
+        {
+          seq: 2,
+          event: 'delta.presentation',
+          payload: {
+            chat_context: { device_id: bNid },
+            resources: [{ path: 'sandbox://workspace/out/anchor_frame.png', mime: 'image/png' }],
+            data: { options: [{ label: '好，重新生成 EP03_S43_macro_v2' }] },
+          },
+        },
+        { seq: 3, event: 'delta.message_done', payload: { chat_context: { device_id: bNid }, message_id: 'm_b1', status: 'completed' } },
+      );
+      const busyRep = await wBusy.read();
+      expect(busyRep.failure).toBe('service_busy');
+      expect(busyRep.sample && 'options' in busyRep.sample ? busyRep.sample.options : []).toEqual([
+        '好，重新生成 EP03_S43_macro_v2',
+      ]);
+
+      // 8c) v0.1.10: Direct pure-protocol replyOption() sends follow-up option text on same session and delivers new video
+      expect(await wBusy.replyOption?.('好，重新生成 EP03_S43_macro_v2')).toEqual({ state: 'sent' });
+      expect(busyClient.streamPayloads).toHaveLength(2);
+      const followNid = String(busyClient.streamPayloads[1]?.node_id ?? '');
+      expect(followNid).not.toBe(bNid);
+      expect(busyClient.streamPayloads[1]?.items).toEqual([
+        { type: 'text', text: '好，重新生成 EP03_S43_macro_v2' },
+      ]);
+      busyClient.events.push(
+        {
+          seq: 4,
+          event: 'delta.presentation',
+          payload: {
+            chat_context: { device_id: followNid },
+            resources: [{ path: 'sandbox://workspace/out/EP03_S43_macro_v2_final.mp4', mime: 'video/mp4' }],
+          },
+        },
+        { seq: 5, event: 'delta.message_done', payload: { chat_context: { device_id: followNid }, message_id: 'm_b2', status: 'completed' } },
+      );
+      const followRep = await wBusy.read();
+      expect(followRep.progress).toBe(100);
+      expect(followRep.sample && 'media' in followRep.sample && followRep.sample.media[0]?.kind).toBe('video');
+      wBusy.close();
+
+      // 8d) v0.1.10 ProjectDesk E2E: service_busy with backup triggers rebuild + short rate cooldown (NOT quota),
+      // while single-account service_busy with option enables direct desk.replyOption() -> video delivery!
+      const deskTmp = await fs.mkdtemp(path.join(os.tmpdir(), 'muse-v10-desk-'));
+      try {
+        const db = openAppDatabase(path.join(deskTmp, 'app.db'));
+        const projMulti = path.join(deskTmp, 'proj-multi');
+        const projSingle = path.join(deskTmp, 'proj-single');
+        await fs.mkdir(projMulti, { recursive: true });
+        await fs.mkdir(projSingle, { recursive: true });
+
+        const clientsByAcc = new Map<string, FakeProtocolClient[]>();
+        const makeClientFor = (accId: string): FakeProtocolClient => {
+          const fc = new FakeProtocolClient();
+          fc.downloadData = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0x01, 0x02]);
+          const list = clientsByAcc.get(accId) ?? [];
+          list.push(fc);
+          clientsByAcc.set(accId, list);
+          return fc;
+        };
+        const names: Record<string, string> = { 'acc-17': 'Muse-17', 'acc-18': 'Muse-18' };
+        const desk = new ProjectDesk(db, undefined, {
+          name: (id) => names[id],
+          open: async (id, task) =>
+            createNativeProtocolWorker({
+              task,
+              loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+              saveCookies: async () => {},
+              resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+              userAgent: 'TestUA',
+              acceptLanguage: 'zh-CN',
+              clientFactory: () => makeClientFor(id),
+            }),
+        });
+
+        // Case 1: 2 accounts in pool -> service_busy on Muse-17 short-cools (rate) and triggers rebuild!
+        await desk.connect(projMulti, {
+          name: 'MultiPool',
+          groupsDir: '',
+          tasksDir: 'tasks',
+          resultsDir: 'results',
+          downloadsDir: 'downloads',
+        });
+        await desk.setPool(projMulti, { members: ['acc-17', 'acc-18'], parallel: 1 });
+        await fs.writeFile(
+          path.join(projMulti, 'tasks', 'S43.v1.json'),
+          JSON.stringify({
+            schema: 'muse-task-1',
+            id: 'S43',
+            version: 1,
+            agent: 'Antigravity',
+            title: '击鼓微距',
+            prompt: '生成3秒击鼓微距视频',
+            pool: 'accounts',
+            context: 'portable',
+            dispatch: 'send',
+            output: 'S43_v1.mp4',
+            references: [],
+          }),
+        );
+        let pushedMulti = false;
+        for (let i = 0; i < 16; i++) {
+          await desk.scan(async () => null, async () => 'sent');
+          await new Promise((r) => setTimeout(r, 30));
+          const c = clientsByAcc.get('acc-17')?.[0];
+          if (c && c.streamPayloads.length > 0 && !pushedMulti) {
+            pushedMulti = true;
+            const nid = String(c.streamPayloads[0]!.node_id);
+            c.events.push(
+              { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: nid }, text: busyText } },
+              {
+                seq: 2,
+                event: 'delta.presentation',
+                payload: {
+                  chat_context: { device_id: nid },
+                  data: { options: [{ label: '好，重新生成 EP03_S43_macro_v2' }] },
+                },
+              },
+              { seq: 3, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, message_id: 'mb1', status: 'completed' } },
+            );
+          }
+          const rec = JSON.parse(await fs.readFile(path.join(projMulti, 'results', 'S43.v1.json'), 'utf8').catch(() => '{}'));
+          if (rec?.workflow?.phase === 'rebuild') break;
+        }
+        const multiReceipt = JSON.parse(await fs.readFile(path.join(projMulti, 'results', 'S43.v1.json'), 'utf8'));
+        expect(multiReceipt.workflow?.phase).toBe('rebuild');
+        expect(multiReceipt.muse?.replies?.[0]?.text).toContain('视频生成服务当前繁忙');
+        const multiView = (await desk.scan()).projects.find((p) => p.root === projMulti)!;
+        expect(multiView.members?.['acc-17']?.state).toBe('rate');
+        expect(multiView.members?.['acc-17']?.quotaHits).toBeUndefined();
+
+        // Case 2: Single account in pool -> service_busy with option preserves awaiting_decision -> desk.replyOption() delivers video!
+        clientsByAcc.clear();
+        await desk.connect(projSingle, {
+          name: 'SinglePool',
+          groupsDir: '',
+          tasksDir: 'tasks',
+          resultsDir: 'results',
+          downloadsDir: 'downloads',
+        });
+        await desk.setPool(projSingle, { members: ['acc-18'], parallel: 1 });
+        await fs.writeFile(
+          path.join(projSingle, 'tasks', 'S44.v1.json'),
+          JSON.stringify({
+            schema: 'muse-task-1',
+            id: 'S44',
+            version: 1,
+            agent: 'Antigravity',
+            title: '单号重生成测试',
+            prompt: '生成3秒单号视频',
+            pool: 'accounts',
+            context: 'portable',
+            dispatch: 'send',
+            output: 'S44_v1.mp4',
+            references: [],
+          }),
+        );
+        let taskKey = '';
+        let pushedSingle = false;
+        for (let i = 0; i < 16; i++) {
+          const state = await desk.scan(async () => null, async () => 'sent');
+          const proj = state.projects.find((p) => p.root === projSingle)!;
+          taskKey = proj.tasks[0]?.key ?? taskKey;
+          await new Promise((r) => setTimeout(r, 30));
+          const c = clientsByAcc.get('acc-18')?.[0];
+          if (c && c.streamPayloads.length > 0 && !pushedSingle) {
+            pushedSingle = true;
+            const nid = String(c.streamPayloads[0]!.node_id);
+            c.events.push(
+              { seq: 1, event: 'delta.text_append', payload: { chat_context: { device_id: nid }, text: busyText } },
+              {
+                seq: 2,
+                event: 'delta.presentation',
+                payload: {
+                  chat_context: { device_id: nid },
+                  data: { options: [{ label: '好，重新生成 EP03_S43_macro_v2' }] },
+                },
+              },
+              { seq: 3, event: 'delta.message_done', payload: { chat_context: { device_id: nid }, message_id: 'ms1', status: 'completed' } },
+            );
+          }
+          const rec = JSON.parse(await fs.readFile(path.join(projSingle, 'results', 'S44.v1.json'), 'utf8').catch(() => '{}'));
+          if (rec?.muse?.state === 'awaiting_decision') break;
+        }
+        const beforeClick = JSON.parse(await fs.readFile(path.join(projSingle, 'results', 'S44.v1.json'), 'utf8'));
+        expect(beforeClick.muse?.state).toBe('awaiting_decision');
+        expect(beforeClick.workflow).toBeUndefined();
+
+        // User clicks the option directly inside the ProjectDesk card (no browser tab needed!)
+        await desk.replyOption(projSingle, taskKey, '好，重新生成 EP03_S43_macro_v2');
+        const replyClient = clientsByAcc.get('acc-18')!.at(-1)!;
+        const replyNid = String(replyClient.streamPayloads.at(-1)!.node_id);
+        replyClient.events.push(
+          {
+            seq: 20,
+            event: 'delta.presentation',
+            payload: {
+              chat_context: { device_id: replyNid },
+              resources: [{ path: 'sandbox://workspace/out/S44_v1.mp4', mime: 'video/mp4' }],
+            },
+          },
+          { seq: 21, event: 'delta.message_done', payload: { chat_context: { device_id: replyNid }, message_id: 'ms2', status: 'completed' } },
+        );
+        for (let i = 0; i < 16; i++) {
+          await desk.scan(async () => null, async () => 'sent');
+          await new Promise((r) => setTimeout(r, 30));
+          const rec = JSON.parse(await fs.readFile(path.join(projSingle, 'results', 'S44.v1.json'), 'utf8'));
+          if (rec.status === 'delivered') break;
+        }
+        const afterClick = JSON.parse(await fs.readFile(path.join(projSingle, 'results', 'S44.v1.json'), 'utf8'));
+        expect(afterClick.status).toBe('delivered');
+        expect(afterClick.file).toBe('downloads/S44_v1.mp4');
+        expect(afterClick.workflow?.phase).toBe('review');
+
+        // Case 3: Permanent disconnect after partial text preserves Muse's partial reply into receipt.muse
+        const projPartial = path.join(deskTmp, 'proj-partial');
+        await fs.mkdir(projPartial, { recursive: true });
+        let partialCalls = 0;
+        const partialFirst = new FakeProtocolClient();
+        const partialDesk = new ProjectDesk(db, undefined, {
+          name: (id) => names[id],
+          open: async (_id, task) =>
+            createNativeProtocolWorker({
+              task,
+              loadCookies: async () => ({ cookies: { hatch_sess: 's' }, cookiesExp: {} }),
+              saveCookies: async () => {},
+              resolveProxyPort: () => ({ ok: true, port: 18080, requireProxy: true }),
+              userAgent: 'TestUA',
+              acceptLanguage: 'zh-CN',
+              maxReadReconnects: 1,
+              readReconnectDelayMs: 5,
+              clientFactory: () => {
+                partialCalls += 1;
+                if (partialCalls === 1) return partialFirst;
+                const broken = new FakeProtocolClient();
+                broken.connectError = new MuseProtocolError('proxy permanently down');
+                return broken;
+              },
+            }),
+        });
+        await partialDesk.connect(projPartial, {
+          name: 'PartialProj',
+          groupsDir: '',
+          tasksDir: 'tasks',
+          resultsDir: 'results',
+          downloadsDir: 'downloads',
+        });
+        await partialDesk.setPool(projPartial, { members: ['acc-18'], parallel: 1 });
+        await fs.writeFile(
+          path.join(projPartial, 'tasks', 'S45.v1.json'),
+          JSON.stringify({
+            schema: 'muse-task-1',
+            id: 'S45',
+            version: 1,
+            agent: 'Antigravity',
+            title: '断连保留回复测试',
+            prompt: '生成测试视频',
+            pool: 'accounts',
+            context: 'portable',
+            dispatch: 'send',
+            output: 'S45_v1.mp4',
+            references: [],
+          }),
+        );
+        for (let i = 0; i < 20; i++) {
+          await partialDesk.scan(async () => null, async () => 'sent');
+          await new Promise((r) => setTimeout(r, 25));
+          if (partialFirst.streamPayloads.length > 0 && !partialFirst.closed) {
+            const pNid = String(partialFirst.streamPayloads[0]!.node_id);
+            partialFirst.events.push({
+              seq: 1,
+              event: 'delta.text_append',
+              payload: { chat_context: { device_id: pNid }, text: '已合成首帧锚点，准备启动视频渲染' },
+            });
+            await partialDesk.scan(async () => null, async () => 'sent');
+            await new Promise((r) => setTimeout(r, 25));
+            partialFirst.closed = true;
+          }
+          const rec = JSON.parse(await fs.readFile(path.join(projPartial, 'results', 'S45.v1.json'), 'utf8').catch(() => '{}'));
+          if (rec?.submission?.reason) break;
+        }
+        const partialReceipt = JSON.parse(await fs.readFile(path.join(projPartial, 'results', 'S45.v1.json'), 'utf8'));
+        expect(partialReceipt.submission?.reason).toContain('读取或下载中断');
+        expect(partialReceipt.muse?.replies?.[0]?.text).toContain('已合成首帧锚点');
+        partialDesk.dispose();
+
+        desk.dispose();
+        db.close();
+      } finally {
+        await fs.rm(deskTmp, { recursive: true, force: true });
+      }
     } finally {
       await fs.rm(tmpDirV7, { recursive: true, force: true });
     }

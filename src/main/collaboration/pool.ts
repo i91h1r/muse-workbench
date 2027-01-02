@@ -44,7 +44,7 @@ type Submission = {
 type Report = {
   sample: DialogueProbe;
   progress?: number;
-  failure?: 'quota' | 'login' | 'rate' | 'region' | 'failed';
+  failure?: 'quota' | 'login' | 'rate' | 'region' | 'service_busy' | 'failed';
   retryAt?: number;
   errorText?: string;
   settled?: boolean;
@@ -63,6 +63,8 @@ export interface PoolWorker {
   read(): Promise<Report>;
   collect(sample: DialogueProbe): Promise<Uint8Array | null>;
   decideApproval?(decision: 'allow_once' | 'deny', approvalId?: string): Promise<{ decided: number; remaining: number }>;
+  replyOption?(option: string): Promise<Submission>;
+  getPartialReply?(): { text: string; options: string[] } | null;
   reportExternalApproval?(approval: PublicUpload | null): void;
   canReveal?(): boolean;
   reveal?(): void;
@@ -613,6 +615,23 @@ export class ProductionPool {
       lease.worker=worker;
       lease.inspection=resume?{state:'ready',preview:null}:await worker.inspect();
     });
+    return lease;
+  }
+
+  /** 将已成功发送后续选项的原生协议 Worker 挂载回活跃租约池，无缝恢复出片跟踪 */
+  attach(project: ProjectView, t: ProjectTask, accountId: string, accountName: string, worker: PoolWorker): Lease {
+    const lease: Lease = {
+      root: project.root,
+      key: t.key,
+      id: accountId,
+      account: accountName,
+      shot: `${t.id} v${t.version}`,
+      worker,
+      inspection: { state: 'ready', preview: null },
+      result: { state: 'sent' },
+      failures: 0,
+    };
+    this.leases.add(lease);
     return lease;
   }
 

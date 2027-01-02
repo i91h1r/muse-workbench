@@ -146,6 +146,9 @@ export function registerProjectDesk(
           case 'decide_approval':
             await desk.decideApproval(action.root, action.key, action.decision, action.approvalId);
             break;
+          case 'reply_option':
+            await desk.replyOption(action.root, action.key, action.option);
+            break;
           case 'pool': await desk.setPool(action.root, action.settings); break;
           case 'cli_workers': await desk.setCliWorkers(action.root, action.workers); break;
           case 'cli_resume': desk.resumeCliWorker(action.worker); break;

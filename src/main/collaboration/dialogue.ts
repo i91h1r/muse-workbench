@@ -1,5 +1,7 @@
 import {
+  hasMuseNonDeliveryFailureCue,
   isMuseRegionRestrictedText,
+  isMuseServiceBusyText,
   museLimitKind, limitLabels, type DialogueContent, type DialogueProbe, type DialogueTarget, type MuseDialogue, type ProjectTask,
 } from '../../shared/collaboration';
 
@@ -153,4 +155,25 @@ export function confirmedRegionRestrictionFailure(reply: MuseDialogue): boolean 
   const text = reply.replies.at(-1)?.text.normalize('NFKC') ?? '';
   if (!text || text.length > 2400) return false;
   return isMuseRegionRestrictedText(text);
+}
+
+/**
+ * 确认本轮因上游生成服务临时繁忙/过载未能产出目标成品（允许 Muse 附带「重新生成」等快捷按钮）。
+ * 严禁在仍处于排队/自动重试说明或已产出成品时误判。
+ */
+export function confirmedServiceBusyFailure(reply: MuseDialogue): boolean {
+  if (
+    reply.replies.some(
+      (r) =>
+        r.media.length > 0 ||
+        r.source !== 'muse' ||
+        COMPLETED_SUCCESS_TEXT_RE.test(r.text),
+    )
+  ) {
+    return false;
+  }
+  const text = reply.replies.at(-1)?.text.normalize('NFKC') ?? '';
+  if (!text || text.length > 2400) return false;
+  if (!isMuseServiceBusyText(text)) return false;
+  return hasMuseNonDeliveryFailureCue(text);
 }
